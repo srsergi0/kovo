@@ -1,0 +1,69 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+      - 'create-kovo-ux@*'
+  workflow_dispatch:
+    inputs:
+      package:
+        description: Package to publish
+        type: choice
+        required: true
+        options:
+          - kovo-ux
+          - create-kovo-ux
+      dry_run:
+        description: Preview npm publish
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          registry-url: https://registry.npmjs.org
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install
+      - run: bun run test
+      - run: bun run build
+      - name: Publish selected package
+        shell: bash
+        env:
+          PACKAGE: ${{ inputs.package }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            case "$GITHUB_REF_NAME" in
+              v*) PACKAGE=kovo-ux; tag_version=${GITHUB_REF_NAME#v} ;;
+              create-kovo-ux@*) PACKAGE=create-kovo-ux; tag_version=${GITHUB_REF_NAME#create-kovo-ux@} ;;
+            esac
+          fi
+
+          if [[ "$PACKAGE" == create-kovo-ux ]]; then
+            cd create-kovo-ux
+          fi
+
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            version=$(node -p "require('./package.json').version")
+            if [[ "$tag_version" != "$version" ]]; then
+              echo "Tag version $tag_version differs from $PACKAGE version $version"
+              exit 1
+            fi
+          fi
+
+          args=(--provenance --access public)
+          if [[ "$DRY_RUN" == true ]]; then
+            args+=(--dry-run)
+          fi
+          npm publish "${args[@]}"

@@ -43,6 +43,8 @@ types/kovo.d.ts           # JSX + hook + @system typings
 | `bun run build` | `src-tsx/` → `src/` (`.ux` + `.js`), auto-registers pages in `manifest.json` |
 | `bun run aiot:build` | build + official toolkit compile/lint → `dist/*.debug.*.rpk` |
 | `bun run dev` | watch mode; recompiles a file and every file that imports it |
+| `kovo dev --sim` | fast browser preview with toolkit rebuilds and live reload on save |
+| `kovo sim` | preview an existing toolkit build in the browser |
 | `bun run dev:emulator` | build, boot the Vela emulator, install and launch the app, then watch |
 | `bun run release` | optimized signed release (`--drop-console log,info,debug --enable-image-png8 --complete-feature`); needs `./sign/private.pem` + `certificate.pem` |
 | `bun test` | project tests, if any |

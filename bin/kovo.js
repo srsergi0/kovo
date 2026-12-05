@@ -13,7 +13,7 @@ const help = `Usage: kovo <command> [options]
 
 Commands:
   build [--clean]                          Compile src-tsx/ into src/
-  dev                                      Build and watch src-tsx/
+  dev [--sim] [--port <port>] [--open]      Watch src-tsx/ and optionally preview in a browser
   dev:emulator, emulator                   Build and launch the Vela emulator
   sim [--dir <dir>] [--port <port>] [--open] Serve the browser simulator
   aiot-build                               Build a debug package with AIoT Toolkit
@@ -30,7 +30,7 @@ function build(clean) {
   main();
 }
 
-try {
+async function main() {
   process.env.KOVO_PROJECT_ROOT = projectRoot;
 
   switch (command) {
@@ -48,9 +48,21 @@ try {
       build(values.clean);
       break;
     }
-    case 'dev':
-      require('../scripts/dev.js');
+    case 'dev': {
+      const { values } = parseArgs({ args, options: {
+        sim: { type: 'boolean' },
+        port: { type: 'string' },
+        open: { type: 'boolean' },
+      } });
+      const { runDevCli } = require('../scripts/dev.js');
+      await runDevCli({
+        root: projectRoot,
+        sim: values.sim,
+        port: values.port ? Number(values.port) : undefined,
+        open: Boolean(values.open),
+      });
       break;
+    }
     case 'dev:emulator':
     case 'emulator':
       require('../scripts/dev-emulator.js');
@@ -61,11 +73,15 @@ try {
         port: { type: 'string' },
         open: { type: 'boolean' },
       } });
-      process.argv.splice(2);
-      if (values.dir !== undefined) process.argv.push('--dir', values.dir);
-      if (values.port !== undefined) process.argv.push('--port', values.port);
-      if (values.open) process.argv.push('--open');
-      require('../simulator/server.js');
+      const { startSimulatorServer } = require('../simulator/server.js');
+      const { close } = await startSimulatorServer({
+        root: projectRoot,
+        buildDir: values.dir,
+        port: values.port ? Number(values.port) : undefined,
+        open: Boolean(values.open),
+      });
+      process.once('SIGINT', close);
+      process.once('SIGTERM', close);
       break;
     }
     case 'aiot-build': {
@@ -82,7 +98,9 @@ try {
     default:
       throw new Error(`Unknown command "${command}". Run kovo --help for usage.`);
   }
-} catch (error) {
+}
+
+main().catch((error) => {
   console.error(`kovo: ${error.message}`);
   process.exitCode = 1;
-}
+});

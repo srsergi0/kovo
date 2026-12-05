@@ -51,7 +51,7 @@ async function startDev({
   runAiotBuild = buildWithAiot,
 } = {}) {
   root = path.resolve(root);
-  const { transformFile, findAffectedFiles, walk, main: fullBuild, SRC_TSX, SRC_OUT } =
+  const { transformFile, findAffectedFiles, walk, main: fullBuild, SRC_TSX, SRC_OUT, STYLE_RE } =
     loadBuildScript('./build-jsx.js', root);
   const { main: copyStatic } = loadBuildScript('./copy-static.js', root);
   const watchers = [];
@@ -83,9 +83,8 @@ async function startDev({
   function compileChange(filename) {
     const fullPath = path.join(SRC_TSX, filename);
     const isSource = /\.(tsx|jsx|ts|js)$/i.test(filename);
-    if (isSource) {
-      const exists = fs.existsSync(fullPath);
-      if (!exists) {
+    if (isSource || STYLE_RE.test(filename)) {
+      if (isSource && !fs.existsSync(fullPath)) {
         const out = path.join(SRC_OUT, filename.replace(/\.[jt]sx$/i, '.ux').replace(/\.ts$/i, '.js'));
         fs.rmSync(out, { force: true });
       }
@@ -143,7 +142,7 @@ async function startDev({
   }
 
   function handleFileChange(_eventType, filename) {
-    if (!filename || closed || !/\.(tsx|jsx|ts|js|png|jpg)$|manifest\.json$/i.test(filename)) return;
+    if (!filename || closed || !/\.(tsx|jsx|ts|js|css|less|scss|png|jpg)$|manifest\.json$/i.test(filename)) return;
     clearTimeout(debounce.get(filename));
     debounce.set(filename, setTimeout(() => {
       debounce.delete(filename);

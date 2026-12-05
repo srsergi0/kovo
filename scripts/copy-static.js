@@ -5,6 +5,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { checkAssetSizes } = require('./diagnostics.js');
 
 const ROOT = path.resolve(process.env.KOVO_PROJECT_ROOT || path.join(__dirname, '..'));
 const SRC_TSX = path.join(ROOT, 'src-tsx');
@@ -93,6 +94,7 @@ function main() {
   const resourcesSrc = path.join(SRC_TSX, 'resources');
   if (fs.existsSync(resourcesSrc)) {
     copyDir(resourcesSrc, path.join(SRC_OUT, 'resources'));
+    for (const warning of checkAssetSizes(resourcesSrc)) console.warn('[kovo] ' + warning.message);
   }
 
   console.log('Done.');

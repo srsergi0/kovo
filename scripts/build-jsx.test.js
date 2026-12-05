@@ -86,4 +86,20 @@ describe('build-jsx dependency tracking', () => {
     const sources = walk(dir, [], /\.(tsx|jsx|ts|js)$/);
     assert.ok(!findAffectedFiles(card, sources).includes(about));
   });
+
+  for (const extension of ['css', 'less', 'scss']) {
+    test('editing or deleting a .' + extension + ' stylesheet rebuilds its TSX importers', () => {
+      const name = 'theme.' + extension;
+      const style = file('styles/' + name, '.card { color: red; }');
+      const page = file('pages/styled/' + extension + '.tsx', [
+        "import '../../styles/" + name + "';",
+        'export default function Styled() { return <div class="card"/>; }',
+      ].join('\n'));
+      const sources = walk(dir, [], /\.(tsx|jsx|ts|js)$/);
+      assert.deepEqual(findImportedFiles(page, dir), [style]);
+      assert.deepEqual(findAffectedFiles(style, sources), [page]);
+      fs.rmSync(style);
+      assert.deepEqual(findAffectedFiles(style, sources), [page]);
+    });
+  }
 });

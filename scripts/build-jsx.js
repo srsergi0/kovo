@@ -12,6 +12,7 @@ const fs = require('fs');
 const path = require('path');
 
 const parser = require('@babel/parser');
+const { validateApiLevels } = require('./diagnostics.js');
 const { buildUxContent, compileScriptModule, resolveSourceFile, sourceCandidates } = require('./babel-plugin-vela-ux.js');
 
 const ROOT = path.resolve(process.env.KOVO_PROJECT_ROOT || path.join(__dirname, '..'));
@@ -21,6 +22,7 @@ const SRC_OUT = path.join(ROOT, 'src');
 const SOURCE_RE = /\.(tsx|jsx|ts|js)$/i;
 const COMPILE_RE = /\.(tsx|jsx)$/i;
 const SCRIPT_RE = /^(?!.*\.d\.ts$).*\.(ts|js)$/i;
+const STYLE_RE = /\.(css|less|scss)$/i;
 
 // ---------------------------------------------------------------------------
 // Dependency resolution
@@ -56,7 +58,9 @@ function relativeImportSpecs(filePath) {
 function findImportedFiles(filePath, within = SRC_TSX) {
   const results = [];
   for (const spec of relativeImportSpecs(filePath)) {
-    const resolved = resolveSourceFile(spec, filePath);
+    const resolved = STYLE_RE.test(spec)
+      ? path.resolve(path.dirname(filePath), spec)
+      : resolveSourceFile(spec, filePath);
     if (resolved && (!within || resolved.startsWith(within))) results.push(resolved);
   }
   return results;
@@ -65,9 +69,10 @@ function findImportedFiles(filePath, within = SRC_TSX) {
 /** Whether `filePath` imports `target`; a deleted target matches any path its imports could have meant. */
 function importsFile(filePath, target) {
   const exists = fs.existsSync(target);
-  return relativeImportSpecs(filePath).some((spec) => (exists
-    ? resolveSourceFile(spec, filePath) === target
-    : sourceCandidates(spec, filePath).includes(target)));
+  return relativeImportSpecs(filePath).some((spec) => {
+    if (STYLE_RE.test(spec)) return path.resolve(path.dirname(filePath), spec) === target;
+    return exists ? resolveSourceFile(spec, filePath) === target : sourceCandidates(spec, filePath).includes(target);
+  });
 }
 
 function buildDependencyGraph(files) {
@@ -109,7 +114,8 @@ function findAffectedFiles(changed, sources = walk(SRC_TSX, [], SOURCE_RE)) {
     affected.add(f);
     for (const imp of sources) if (imp !== f && !affected.has(imp) && importsFile(imp, f)) queue.push(imp);
   }
-  return [...affected].filter((f) => (COMPILE_RE.test(f) || SCRIPT_RE.test(f)) && fs.existsSync(f));
+  const includeScripts = !STYLE_RE.test(changed);
+  return [...affected].filter((f) => (COMPILE_RE.test(f) || (includeScripts && SCRIPT_RE.test(f))) && fs.existsSync(f));
 }
 
 // ---------------------------------------------------------------------------
@@ -134,9 +140,21 @@ function isCompilable(source) {
   return /export\s+default\b/.test(source);
 }
 
-function transformFile(filePath) {
+function readManifest() {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(SRC_TSX, 'manifest.json'), 'utf8')) ?? {};
+  } catch (_) {
+    // copy-static reports malformed manifests.
+    return {};
+  }
+}
+
+function transformFile(filePath, manifest = readManifest()) {
   const source = fs.readFileSync(filePath, 'utf8');
   const rel = path.relative(SRC_TSX, filePath);
+  for (const warning of validateApiLevels({ source, manifest, filename: rel })) {
+    console.warn('[kovo] ' + rel + ': ' + warning.message);
+  }
   if (SCRIPT_RE.test(filePath)) {
     const exported = [...source.matchAll(/export\s+(?:default\s+)?(?:async\s+)?(?:function\*?|const|let|var|class)\s+([\w$]+)/g)]
       .map((m) => m[1]);
@@ -188,8 +206,9 @@ function main() {
   }
 
   console.log('\nTransforming...');
-  for (const f of walk(SRC_TSX, [], SCRIPT_RE)) transformFile(f);
-  for (const f of buildOrder) transformFile(f);
+  const manifest = readManifest();
+  for (const f of walk(SRC_TSX, [], SCRIPT_RE)) transformFile(f, manifest);
+  for (const f of buildOrder) transformFile(f, manifest);
 
   console.log('\nDone.');
 }
@@ -204,6 +223,7 @@ module.exports = {
   SRC_TSX,
   SRC_OUT,
   ROOT,
+  STYLE_RE,
 };
 
 if (require.main === module) {

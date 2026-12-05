@@ -58,7 +58,15 @@ export const style = `
   }
 `;
 
-export default function StatCard({ title = 'Activity', value = '0', unit = 'PTS', badge = 'GOAL 80%', progress = '70%' }) {
+interface StatCardProps {
+  title?: string;
+  value?: string | number;
+  unit?: string;
+  badge?: string;
+  progress?: string;
+}
+
+export default function StatCard({ title = 'Activity', value = '0', unit = 'PTS', badge = 'GOAL 80%', progress = '70%' }: StatCardProps) {
   return (
     <div className="stat-card">
       <div className="stat-header">

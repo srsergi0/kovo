@@ -12,6 +12,9 @@
   #side { width: 340px; border-left: 1px solid var(--line); background: var(--panel); display: flex; flex-direction: column; }
   #side header { padding: 12px; border-bottom: 1px solid var(--line); display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   #side h1 { font-size: 14px; margin: 0 8px 0 0; color: var(--accent); }
+  #build-status { border: 1px solid var(--line); border-radius: 999px; padding: 2px 8px; color: var(--muted); font-size: 11px; }
+  #build-status[data-state="building"] { color: var(--warn); }
+  #build-status[data-state="error"] { color: #f87171; }
   select, button { background: #0f131a; color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; font: inherit; cursor: pointer; }
   #route { padding: 8px 12px; color: var(--muted); border-bottom: 1px solid var(--line); font-family: ui-monospace, monospace; }
   #log { flex: 1; overflow: auto; padding: 8px 12px; font-family: ui-monospace, monospace; font-size: 12px; }
@@ -53,6 +56,7 @@
   :where(#vela-screen .sim-toast) { position: absolute; left: 50%; bottom: 12%; translate: -50% 0; background: #333d; color: #fff; padding: 10px 22px; border-radius: 999px; font-size: 24px; z-index: 10; display: block; }
   #error { position: absolute; inset: 0; background: #2a0d0d; color: #fecaca; font: 12px/1.4 ui-monospace, monospace; padding: 24px; white-space: pre-wrap; overflow: auto; display: none; z-index: 20; }
 </style>
+<link rel="stylesheet" href="/sim/widgets.css">
 <style id="page-style"></style>
 </head>
 <body>
@@ -64,8 +68,13 @@
 <aside id="side">
   <header>
     <h1>Kovo Simulator</h1>
+    <span id="build-status" role="status">Loading…</span>
     <select id="profile" aria-label="Device"></select>
-    <button id="back" title="router.back()">← Back</button>
+    <button id="back" title="Hardware back (Escape)">← Back</button>
+    <span id="crown-controls" hidden>
+      <button id="crown-up" aria-label="Rotate crown up">Crown ↑</button>
+      <button id="crown-down" aria-label="Rotate crown down">Crown ↓</button>
+    </span>
     <button id="reload" title="Reload app">Reload</button>
   </header>
   <div id="route">—</div>

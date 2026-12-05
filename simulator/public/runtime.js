@@ -438,7 +438,7 @@ export async function startApp({ screen, styleEl, device }) {
       destroyPage(stack.pop());
       const p = stack[stack.length - 1];
       p.root.style.display = '';
-      styleEl.textContent = styleToCss(p.def.style, '#vela-screen');
+      styleEl.textContent = styleToCss(p.def.style, '#vela-screen', { device });
       if (typeof p.vm.onShow === 'function') p.vm.onShow();
       window.dispatchEvent(new CustomEvent('sim:page', { detail: { route: p.route, depth: stack.length } }));
     },
@@ -530,7 +530,14 @@ export async function startApp({ screen, styleEl, device }) {
       if (mode === 'replace') destroyPage(stack.pop());
       else hidePage(current);
     }
-    const registry = createComponentRegistry({ createVM, styleToCss, scope, effect, queueJob, warn });
+    const registry = createComponentRegistry({
+      createVM,
+      styleToCss: (rules, sel, opts) => styleToCss(rules, sel, { device, ...opts }),
+      scope,
+      effect,
+      queueJob,
+      warn,
+    });
     registry.registerFromBundle(exportsObj);
     const pageMeta = { name: route, path: `/${route}`, component };
     const pageCtx = { registry, app, pageMeta, styleContainer };
@@ -539,7 +546,7 @@ export async function startApp({ screen, styleEl, device }) {
     const page = { route, params, def, root: null, vm: null, stop: null, registry, pageCtx };
     const vm = createVM(def, { params, app, page: pageMeta });
     page.vm = vm;
-    styleEl.textContent = styleToCss(def.style, '#vela-screen');
+    styleEl.textContent = styleToCss(def.style, '#vela-screen', { device });
     const root = document.createElement('div');
     root.className = 'vela-page';
     page.root = root;

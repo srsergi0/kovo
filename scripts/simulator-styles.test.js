@@ -55,6 +55,83 @@ test('keyframes accept object and array forms', async () => {
   ]), '@keyframes rise { 0% { top: 10px } 100% { top: 0px } }\n@keyframes fade { from { opacity: 0 } 50%, to { opacity: 1 } }');
 });
 
+test('AIoT Toolkit 2.0.5 Vela media tuples filter rules against each device profile', async () => {
+  const { styleToCss } = await styles;
+  const { getProfile } = await devices;
+  const rules = [
+    [[[0, 'card']], { width: '300px' }],
+    [{ condition: 'screen and (shape:circle)' }, [[0, 'card']], { width: '320px' }],
+    [{ condition: 'screen and (shape:rect)' }, [[0, 'card']], { width: '321px' }],
+    [{ condition: 'screen and (shape:pill-shaped)' }, [[0, 'card']], { width: '322px' }],
+    [{ condition: 'screen and (min-width:400px)' }, [[0, 'card']], { width: '323px' }],
+    [{ condition: 'screen and (shape:circle) and (min-width:466px)' }, [[0, 'card']], { width: '324px' }],
+    [{ condition: 'screen and (device-width:466px)' }, [[0, 'card']], { width: '325px' }],
+    [{ condition: 'screen and (width:466px)' }, [[0, 'card']], { width: '326px' }],
+  ];
+  for (const [profile, expected] of [
+    ['round-466', [300, 320, 323, 324, 325, 326]],
+    ['round-480', [300, 320, 323, 324]],
+    ['rect-432x514', [300, 321, 323]],
+    ['rect-390x450', [300, 321]],
+    ['band-212x520', [300, 322]],
+  ]) {
+    assert.equal(styleToCss(rules, '#vela-screen', { device: getProfile(profile) }),
+      expected.map((width) => `#vela-screen .card { width: ${width}px }`).join('\n'), profile);
+  }
+  assert.equal(styleToCss(rules, '#vela-screen'), [
+    '#vela-screen .card { width: 300px }',
+    '#vela-screen:where([data-shape="circle"]) .card { width: 320px }',
+    '#vela-screen:where([data-shape="rect"]) .card { width: 321px }',
+    '#vela-screen:where([data-shape="pill"]) .card { width: 322px }',
+  ].join('\n'));
+});
+
+test('object and grouped tuple media styles preserve scope and order', async () => {
+  const { styleToCss } = await styles;
+  const rules = { list: [
+    {
+      '.card': { width: 300 },
+      '@MEDIA': [
+        { condition: 'screen and (shape:rect)', '.card, text': { width: 320 } },
+        { condition: 'screen and (shape:rect) and (max-device-height:514px)', '.card': { width: 321 } },
+      ],
+    },
+    ['@media', '(shape: rect)', [
+      [[[0, 'card']], { width: 322 }],
+    ]],
+    ['@media', [['(shape: circle)', { '.card': { width: 400 } }]]],
+    { '@media': { '(shape: pill-shaped)': { '.card': { width: 200 } } } },
+  ] };
+  assert.equal(styleToCss(rules, '.component', { device: { shape: 'rect', width: 432, height: 514 } }), [
+    '.component .card { width: 300px }',
+    '.component .card, .component [data-tag="text"] { width: 320px }',
+    '.component .card { width: 321px }',
+    '.component .card { width: 322px }',
+  ].join('\n'));
+  assert.equal(styleToCss(rules, '.component', { device: { shape: 'pill' } }), [
+    '.component .card { width: 300px }',
+    '.component .card { width: 200px }',
+  ].join('\n'));
+});
+
+test('matchesMediaCondition evaluates shape and inclusive device bounds', async () => {
+  const { matchesMediaCondition } = await styles;
+  const band = { shape: 'pill', width: 212, height: 520 };
+  for (const query of [
+    'screen and (shape:pill-shaped)',
+    'SCREEN AND (SHAPE: PILL-SHAPED) AND (MIN-WIDTH: 212PX)',
+    '(device-width:212px) and (max-width: 212px) and (height: 520px)',
+    '(min-device-height:520px) and (max-height:520px)',
+  ]) assert.equal(matchesMediaCondition(query, band), true, query);
+  for (const query of [
+    '(shape: rect)', '(shape: circle)', '(shape: other)', '(min-width: 212.5px)', '(max-height: 519px)',
+    '(width: 213px)', '(height: 520vh)', '(shape: pill-shaped) and (hover: hover)', 'print', '',
+  ]) assert.equal(matchesMediaCondition(query, band), false, query);
+  assert.equal(matchesMediaCondition('(max-width: 400px)', { shape: 'rect' }), false);
+  assert.equal(matchesMediaCondition('(shape:pill-shaped)', { shape: 'pill-shaped' }), true);
+  assert.equal(matchesMediaCondition('(shape:pill-shaped)'), false);
+});
+
 test('element animation converts Vela frames and preserves native controls and callbacks', async () => {
   const { createElementAnimate } = await styles;
   const calls = [];

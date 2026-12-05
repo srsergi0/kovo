@@ -31,7 +31,7 @@ function checkFixture(t, source) {
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const fixture = path.join(directory, 'fixture.tsx');
   fs.writeFileSync(fixture, source);
-  const options = { ...readConfig().options, strict: true, skipLibCheck: false, types: [] };
+  const options = { ...readConfig().options, strict: true, skipLibCheck: false, noUncheckedSideEffectImports: true, types: [] };
   return ts.getPreEmitDiagnostics(ts.createProgram([declaration, fixture], options));
 }
 
@@ -119,6 +119,60 @@ test('hooks, Vela JSX and system modules type-check in a strict TSX app', (t) =>
         </div>
       );
     }
+  `));
+});
+
+test('v0.5 hooks and stylesheet imports type-check in a strict app', (t) => {
+  assertNoDiagnostics(checkFixture(t, `
+    import { useReducer, useAppStore, useScreenShape, useEffect, useLayoutEffect } from 'kovo-ux';
+    import { useEffect as useKovoEffect } from 'kovo';
+    import { useLayoutEffect as useVelaLayoutEffect } from 'vela-jsx';
+    import { useEffect as useReactEffect, useReducer as useReactReducer } from 'react';
+    import type { Reducer, Dispatch, SetState, ScreenShape, ScreenShapeInfo } from 'kovo-ux';
+    import fetch from '@system.fetch';
+    import './page.css';
+    import './page.less';
+    import './page.scss';
+
+    type Action = { type: 'add'; amount: number } | { type: 'reset' };
+    const reducer: Reducer<number, Action> = (state, action) =>
+      action.type === 'add' ? state + action.amount : 0;
+    const [count, dispatch] = useReducer(reducer, 0);
+    const [lazyCount, reset]: [number, Dispatch<Action>] = useReactReducer(
+      reducer, '42', (initial) => Number(initial.toUpperCase())
+    );
+    dispatch({ type: 'add', amount: count + lazyCount });
+    reset({ type: 'reset' });
+
+    const [name, setName]: [string, SetState<string>] = useAppStore('name', 'watch');
+    setName((previous) => previous + name);
+    const [saved, setSaved] = useAppStore<number>('count');
+    const optional: number | undefined = saved;
+    setSaved((previous) => (previous ?? 0) + (optional ?? 0));
+    const [missing, setMissing] = useAppStore('missing');
+    const omitted: undefined = missing;
+    setMissing(omitted);
+    const info: ScreenShapeInfo = useScreenShape();
+    const shape: ScreenShape = info.shape;
+    const label: string = info.width.toFixed() + info.height.toFixed() + shape;
+    const flags: boolean[] = [info.isCircle, info.isRect, info.isPill];
+
+    useEffect(async () => { await fetch.fetch({ url: 'https://example.com' }); }, []);
+    useLayoutEffect(async () => {}, []);
+    useKovoEffect(async () => {}, []);
+    useVelaLayoutEffect(async () => {}, []);
+    useReactEffect(async () => {}, []);
+
+    // @ts-expect-error Only the declared actions can be dispatched.
+    dispatch({ type: 'subtract', amount: 1 });
+    // @ts-expect-error The lazy initializer must return the reducer state type.
+    useReducer(reducer, '42', (initial) => initial);
+    // @ts-expect-error The store without a default can initially be undefined.
+    const required: number = saved;
+    // @ts-expect-error The initialized store only accepts its inferred state type.
+    setName(123);
+    // @ts-expect-error An async effect cannot return a cleanup function.
+    useEffect(async () => () => {}, []);
   `));
 });
 

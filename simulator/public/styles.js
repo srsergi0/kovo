@@ -53,6 +53,44 @@ function declarations(properties, names) {
 
 const isPart = (part) => Array.isArray(part) && typeof part[0] === 'number';
 const isKeyframes = (name) => typeof name === 'string' && /^@keyframes$/i.test(name);
+const isMedia = (name) => typeof name === 'string' && /^@media$/i.test(name);
+
+function normalizeShape(shape) {
+  return shape === 'pill-shaped' ? 'pill' : shape;
+}
+
+function parseMediaCondition(condition) {
+  if (typeof condition !== 'string' || !condition.trim()) return;
+  const features = [];
+  for (const part of condition.trim().toLowerCase().split(/\s+and\s+/)) {
+    if (part === 'screen' || part === 'all') continue;
+    const shape = part.match(/^\(\s*shape\s*:\s*(circle|rect|pill-shaped|pill)\s*\)$/);
+    if (shape) {
+      features.push({ name: 'shape', value: normalizeShape(shape[1]) });
+      continue;
+    }
+    const size = part.match(/^\(\s*(?:(min|max)-)?(?:device-)?(width|height)\s*:\s*(\d+(?:\.\d+)?)(?:px)?\s*\)$/);
+    if (!size) return;
+    features.push({ name: size[2], bound: size[1], value: Number(size[3]) });
+  }
+  return features;
+}
+
+function matchesMediaFeatures(features, device) {
+  return features.every(({ name, bound, value }) => {
+    if (name === 'shape') return normalizeShape(device.shape) === value;
+    const size = device[name];
+    if (!Number.isFinite(size)) return false;
+    if (bound === 'min') return size >= value;
+    if (bound === 'max') return size <= value;
+    return size === value;
+  });
+}
+
+export function matchesMediaCondition(condition, device) {
+  const features = parseMediaCondition(condition);
+  return !!features && !!device && matchesMediaFeatures(features, device);
+}
 
 function collectKeyframes(data, definitions) {
   if (!data || typeof data !== 'object') return;
@@ -106,32 +144,83 @@ function renderSelector(parts) {
 export function styleToCss(rules, scopeSel, options = {}) {
   const definitions = new Map();
   const selectors = [];
-  const entries = Array.isArray(rules) && !isKeyframes(rules[0]) ? rules : [rules];
-  for (const rule of entries) {
+
+  function addMedia(condition, body, scope) {
+    const features = parseMediaCondition(condition);
+    if (!features) return;
+    if (options.device) {
+      if (matchesMediaFeatures(features, options.device)) collectRules(body, scope);
+    } else if (features.every(({ name }) => name === 'shape')) {
+      // Keep the extra filter out of the cascade's specificity.
+      const attributes = features.map(({ value }) => `[data-shape="${value}"]`).join('');
+      collectRules(body, attributes ? scope + ':where(' + attributes + ')' : scope);
+    }
+  }
+
+  function addMediaEntries(data, scope) {
+    if (!data || typeof data !== 'object') return;
+    if (Array.isArray(data) && typeof data[0] === 'string') {
+      addMedia(data[0], data[1], scope);
+    } else if (Array.isArray(data)) {
+      for (const entry of data) addMediaEntries(entry, scope);
+    } else if (typeof data.condition === 'string') {
+      const { condition, rules, ...styles } = data;
+      addMedia(condition, rules ?? styles, scope);
+    } else {
+      for (const [condition, body] of Object.entries(data)) addMedia(condition, body, scope);
+    }
+  }
+
+  function collectRule(rule, scope) {
     if (Array.isArray(rule)) {
       const [raw, properties] = rule;
       if (isKeyframes(raw)) collectKeyframes(properties, definitions);
-      else if (Array.isArray(raw) && properties && typeof properties === 'object') {
+      else if (isMedia(raw)) {
+        if (typeof properties === 'string') addMedia(properties, rule[2], scope);
+        else addMediaEntries(properties, scope);
+      } else if (typeof raw?.condition === 'string') {
+        // AIoT Toolkit's Vela build prepends media metadata to a style tuple.
+        addMedia(raw.condition, [[properties, rule[2]]], scope);
+      } else if (Array.isArray(raw) && properties && typeof properties === 'object') {
         const parts = isPart(raw) ? [[raw]] : isPart(raw[0]) ? [raw] : raw;
         for (const selector of parts) {
           const keyframes = selector?.find?.((part) => isPart(part) && part[0] === 3);
           if (keyframes) definitions.set(keyframes[1], properties.keyframes);
         }
-        selectors.push([parts, properties]);
+        selectors.push([parts.map(renderSelector).filter(Boolean), properties, scope]);
       }
     } else if (rule && typeof rule === 'object') {
       for (const [name, data] of Object.entries(rule)) {
         if (isKeyframes(name)) collectKeyframes(data, definitions);
+        else if (isMedia(name)) addMediaEntries(data, scope);
+        else if (name === 'list' && Array.isArray(data)) collectRules(data, scope);
+        else if (data && typeof data === 'object' && !Array.isArray(data)) {
+          const parts = name.split(',').map((part) => part.trim().replace(
+            /^[a-z][\w-]*/i, (tag) => '[data-tag="' + cssEscape(tag) + '"]',
+          )).filter(Boolean);
+          selectors.push([parts, data, scope]);
+        }
       }
     }
   }
+
+  function collectRules(data, scope) {
+    if (Array.isArray(data) && !isKeyframes(data[0]) && !isMedia(data[0]) && !data[0]?.condition) {
+      for (const rule of data) collectRule(rule, scope);
+    } else {
+      collectRule(data, scope);
+    }
+  }
+
+  // Dimension queries need the simulated hardware size, which can differ from the design canvas.
+  collectRules(rules, scopeSel ?? '');
   const names = new Map();
   if (options.keyframesPrefix) {
     for (const name of definitions.keys()) names.set(name, cssEscape(options.keyframesPrefix + name));
   }
   const css = [];
-  for (const [parts, properties] of selectors) {
-    const selector = parts.map(renderSelector).filter(Boolean).map((part) => scopeSel ? scopeSel + ' ' + part : part).join(', ');
+  for (const [parts, properties, scope] of selectors) {
+    const selector = parts.map((part) => scope ? scope + ' ' + part : part).join(', ');
     if (selector) css.push(selector + ' { ' + declarations(properties, names) + ' }');
   }
   for (const [name, frames] of definitions) css.push(renderKeyframes(name, frames, names));

@@ -46,7 +46,7 @@ types/kovo.d.ts           # JSX + hook + @system typings
 | `kovo dev --sim` | fast browser preview with toolkit rebuilds and live reload on save |
 | `kovo sim` | preview an existing toolkit build in the browser |
 | `bun run dev:emulator` | build, boot the Vela emulator, install and launch, then hot-redeploy `.rpk` on save (`--device <id>`, `--vvd <name>`, `--list-devices`, `--no-watch`) |
-| `kovo deploy` | deploy `.rpk` to a physical watch over LAN Wi-Fi QR (`--qr`, default) or USB/Wi-Fi ADB (`--adb`, `--serial`, `--dry-run`, `--list-devices`) |
+| `kovo deploy` | deploy `.rpk` to a physical watch over LAN Wi-Fi QR (`--qr`, default), PC Bluetooth via AstroBox (`--astrobox`, `--astrobox-connect`, `--astrobox-device`, `--no-wait`), or USB/Wi-Fi ADB (`--adb`, `--serial`, `--dry-run`, `--list-devices`) |
 | `kovo profile` | report `.rpk` weight, page JS sizes, image decoded RGBA RAM, and ~8 MB QuickJS memory budget (`--json`, `--strict`, `--device <id>`) |
 | `bun run release` | optimized signed release (`--drop-console log,info,debug --enable-image-png8 --complete-feature`) + compact budget summary; needs `./sign/private.pem` + `certificate.pem` |
 | `bun test` | project tests, if any |

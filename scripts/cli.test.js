@@ -25,7 +25,7 @@ test('kovo prints the installed version and command help', () => {
     assert.match(stdout, /build \[--clean\]/);
     assert.match(stdout, /dev \[--sim\]/);
     assert.match(stdout, /dev:emulator/);
-    assert.match(stdout, /deploy \[--qr\|--adb\]/);
+    assert.match(stdout, /deploy \[--qr\|--adb\|--astrobox\]/);
     assert.match(stdout, /profile, analyze/);
     assert.match(stdout, /sim \[--dir/);
   }

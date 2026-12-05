@@ -72,6 +72,7 @@ function layout(profile, design) {
   viewport.style.height = `${profile.height * fit}px`;
   window.simScale = px / design;
   screen.style.transform = `scale(${window.simScale})`;
+  screen.dataset.shape = profile.shape;
   device.className = profile.shape;
 }
 

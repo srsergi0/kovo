@@ -73,11 +73,11 @@ openssl req -newkey rsa:2048 -nodes -keyout private.pem -x509 -days 3650 -out ce
 | :--- | :--- |
 | **Page** `pages/x/x.tsx` | `export default function X()` with **no props**. State becomes `protected` data, so **router params override state with the same name**. Params arrive as **strings** and are already set when effects first run (`onInit`). Declare them with a **literal** initial value (`const [id] = useState('')` — the setter is optional): a non-literal initial value is assigned in `onInit` and would overwrite the param. |
 | **Component** `components/X/X.tsx` | `export default function X({ a = 1, onPick })` — destructured props with defaults; `on*` props are events. |
-| **Hook module** `.ts`/`.tsx` without default export | `export function useX(...)`. Inlined into each caller at compile time (relative imports only). |
+| **Hook module** `.ts`/`.tsx` without default export | `export function useX(...)`. Inlined into each caller at compile time (same file, relative import, or npm package). |
 | **Helper module** `.ts`/`.js` | Plain functions/constants. Emitted as `.js`; import with relative paths. |
 | **App** `app.tsx` | Object form only: `export default { onCreate() {}, onDestroy() {} }`. |
 
-Styles: `export const style = \`...css...\`` in the same file (optionally `export const styleLang = 'less'`).
+Styles: `export const style = \`...css...\`` in the same file (optionally `export const styleLang = 'less'`), or external `import './page.css'` / `.less` / `.scss` (merged into `<style>` and watched automatically). Multi-shape CSS `@media (shape: circle | rect | pill-shaped)` is supported.
 
 ---
 
@@ -181,6 +181,9 @@ export default function Detail() {
 | `setX(v)` anywhere (callbacks, `function(){}`, expressions, timers) | `this.x = v` |
 | `setX(p => p + 1)` | `this.x = this.x + 1` |
 | `setList([...list, a])` / `setList([a, ...list])` | `this.list.push(a)` / `this.list.unshift(a)` (in-place, memory guide) |
+| `const [s, dispatch] = useReducer(reducer, init, initFn?)` | `data`/`protected` state + `dispatch` method (supports inline, module, or imported reducers and lazy init) |
+| `const [v, setV] = useAppStore('key', init)` | cross-page reactive shared state over `this.$app.$def.kovoStore` (auto-syncs on `onInit`/`onShow`, unsubscribes on `onDestroy`) |
+| `const { shape, width, height, isCircle, isRect, isPill } = useScreenShape()` | queries `@system.device` `getInfo` in `onInit` (declare `{ "name": "system.device" }` in `manifest.json` or build with `--complete-feature`) |
 | `const total = a + b` (reads state/props) | `computed` |
 | `useMemo(() => …, deps)` | `computed` |
 | `useCallback(fn, deps)` / inner `function f(){}` / `const f = () => {}` | method |
@@ -189,8 +192,10 @@ export default function Detail() {
 | `useEffect(fn, [])` | runs in `onInit` (in `onReady` if it touches a DOM ref) |
 | `useEffect(fn, [a, obj.b, \`${x}\`])` | runs once, then re-runs via `$watch` on every state/prop/computed it reads |
 | `useEffect(() => { …; return cleanup }, …)` | cleanup runs before re-runs and in `onDestroy` |
+| `useEffect(async () => { await fetch.fetch(...); }, [deps])` | `async kovoEffectN()` with automatic `this.kovoDestroyed` guard after every `await` (safe against Back/unmount while a request is in flight) |
 | `useLayoutEffect` | same as `useEffect` |
-| Custom hook `useX()` (same file or relative import) | inlined; destructuring aliases rename (`const { a: b } = useX()`); calling it twice keeps separate state (clashing internal names get a suffix, e.g. `data2`) |
+| Custom hook `useX()` (same file, relative import, or npm package) | inlined; destructuring aliases rename (`const { a: b } = useX()`); calling it twice keeps separate state (clashing internal names get a suffix, e.g. `data2`) |
+| External stylesheet `import './page.css'` / `.less` / `.scss` | merged into `<style>` (setting `lang` for `.less`/`.scss`), stripped from `<script>` |
 | Child prop `onSelect` called as `onSelect(a, b)` | `this.$emit('select', …)`; parent `onSelect={fn}` receives `(a, b)` |
 | TS prop types (`{ title: string }`) | `props: { title: { type: String } }` |
 | Module-level constants/helpers used in JSX | bridged onto the ViewModel automatically |
@@ -200,11 +205,10 @@ export default function Detail() {
 | Not supported | Use instead |
 | :--- | :--- |
 | Early `return` in a component | Ternary / `&&` inside the single returned JSX |
-| `useContext`, `useReducer`, `useId`, `useTransition`, `useDeferredValue`, context providers, portals, `memo`, `forwardRef` | Props + events; shared app data via `app.tsx` (`this.$app.$def` in hand-written code) or a helper module |
+| `useContext`, `useId`, `useTransition`, `useDeferredValue`, context providers, portals, `memo`, `forwardRef` | Props + events; cross-page shared state via `useAppStore('key', init)` or `useReducer` |
 | `useEffect` without deps expecting re-runs after every render | There is no render loop. Pass explicit `[deps]` |
 | Spread props `{...props}`, `{...style}`, spread children | Pass props explicitly |
 | `children` / slots | No `<slot>` in Vela. Pass data as props |
-| Hooks from npm packages | Copy the hook into `src-tsx/hooks/` (only relative imports are inlined) |
 | Class components | Function components |
 | `className` computed from arbitrary runtime strings (`className={cls}`) | Works, but disables unused-CSS pruning for the file; prefer `cond ? 'a' : 'b'` |
 | Functions inside JSX bindings inside loops (`items.map(i => <text>{i.tags.filter(f).length}</text>)`) | Precompute in a derived value (computed) |

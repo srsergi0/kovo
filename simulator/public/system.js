@@ -120,7 +120,7 @@ export function createSystemModules(sim) {
       done(o, true, {
         brand: 'Xiaomi', manufacturer: 'Xiaomi', model: sim.device.name, product: sim.device.id,
         osType: 'vela', osVersionName: 'simulator', platformVersionCode: 1000, APILevel: 4,
-        deviceType: sim.device.type, screenShape: sim.device.shape,
+        deviceType: sim.device.type, screenShape: sim.device.shape === 'pill' ? 'pill-shaped' : sim.device.shape,
         screenWidth: sim.device.width, screenHeight: sim.device.height, screenDensity: 2,
         language: navigator.language.split('-')[0], region: (navigator.language.split('-')[1] || '').toUpperCase(),
       });

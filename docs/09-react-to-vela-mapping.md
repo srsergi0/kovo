@@ -15,6 +15,9 @@ Kovo compiles React-style components onto **native Vela ViewModel features**. Th
 | `setX(prev => prev + 1)` | `this.x = this.x + 1` |
 | `setX(prev => { ... })` | `this.x = (prev => { ... })(this.x)` |
 | `setX` passed as a value | `v => this.x = typeof v === "function" ? v(this.x) : v` |
+| `const [s, dispatch] = useReducer(reducer, initArg, init?)` | `data`/`protected` state + `dispatch` method invoking `reducer(this.s, action)` (lazy `init(initArg)` runs in `onInit`) |
+| `const [v, setV] = useAppStore('key', init)` | cross-page reactive store over `this.$app.$def.kovoStore` with subscriber sync in `onInit`/`onShow` and cleanup in `onDestroy` |
+| `const { shape, width, height, isCircle, isRect, isPill } = useScreenShape()` | auto-imports `@system.device`, queries `device.getInfo` in `onInit`, reactive screen metrics + shape computed flags |
 | `const total = a + b` (reads state/props) | `computed: { total() { return this.a + this.b } }` |
 | `useMemo(() => ..., deps)` | `computed` |
 | `useCallback(fn, deps)` | method |
@@ -27,9 +30,11 @@ Kovo compiles React-style components onto **native Vela ViewModel features**. Th
 | `useEffect(fn, [])` | body inlined in `onInit` (or `onReady` when it touches a DOM ref) |
 | `useEffect(fn, [a, obj.b])` | `kovoEffectN()` + `this.$watch('a', 'kovoEffectN')` |
 | `useEffect(() => { ...; return cleanup })` | cleanup runs before re-runs and in `onDestroy` |
+| `useEffect(async () => { await ... }, [deps])` | `async kovoEffectN()` (never inlined into `onInit`) with `this.kovoDestroyed` guard after every `await` and set in `onDestroy` |
+| `import './page.css'` / `.less` / `.scss` | stylesheet merged into `<style>` (auto-setting `lang="less"`/`"scss"`), stripped from `<script>`, tracked by dev watcher |
 | child prop `onSelect` + `onSelect(a, b)` | `this.$emit('select', { kovoArgs: [a, b] })` |
 | parent `<Child onSelect={fn} />` | `@select="kovoHandlerN"` → `fn(...kovoArgs(evt))` |
-| custom hook `useX()` (same file or relative import) | inlined; params substituted, `const { a: b } = useX()` renames; internal names that clash with the component, an earlier hook call or the call arguments get a numeric suffix (`data2`), so calling a hook twice keeps separate state; the hook module's imports and helpers are copied into the page, and the hook import is dropped |
+| custom hook `useX()` (same file, relative import, or npm package) | inlined; params substituted, `const { a: b } = useX()` renames; internal names that clash with the component, an earlier hook call or the call arguments get a numeric suffix (`data2`), so calling a hook twice keeps separate state; the hook module's imports and helpers are copied into the page, and the hook import is dropped |
 | TypeScript props `({ title }: { title: string })` | `props: { title: { type: String } }` |
 
 Rewriting is **scope-aware** (Babel bindings): parameters, local variables, object keys and strings that share a name with state are never touched. Inside nested `function () {}` callbacks Kovo uses a `const kovoSelf = this` alias.
@@ -71,11 +76,12 @@ Stateful components keep the normal `<import name="..." src="....ux">` path.
 | `for` loop variables cannot start with `$` or `_` | compile error |
 | `tid` only accepts a property name of the item | `key={item.prop}` → `tid="prop"`; anything else warns and falls back to the index |
 | Templates cannot contain functions | hoisted to a computed, or a warning inside loops |
-| Only `.class`, `#id`, `tag` and `,` selectors | warning for descendant, child, sibling, pseudo, attribute, `*` and `.a.b` selectors |
+| Only `.class`, `#id`, `tag`, `,` selectors and `@media (shape: circle\|rect\|pill-shaped)` | warning for descendant, child, sibling, pseudo, attribute, `*` and `.a.b` selectors; `@media (shape: ...)` blocks are preserved and linted |
 | `display` only supports `flex` and `none` | warning |
 | No `<slot>` is documented | warning when children are passed to a component |
-| Early `return` in a component | compile error — use a ternary in the returned JSX |
-| Hooks imported from packages (non-relative paths) | warning — only same-file and relative-import hooks are inlined |
+| Early `return` in a component | compile error with exact `file:line:col` code frame — use a ternary in the returned JSX |
+| `@system.*` module exceeds `manifest.json` `minPlatformVersion`/`minAPILevel` | build warning (`scripts/diagnostics.js`) |
+| Static assets in `src-tsx/resources/` > 200 KB | build warning (`scripts/copy-static.js`) |
 
 ### Glyphs: no emoji in the watch font
 

@@ -31,3 +31,11 @@ const aiot = require.resolve('aiot-toolkit/lib/bin.js', { paths: [ROOT, __dirnam
 execFileSync(process.execPath, [
   aiot, 'release', '--complete-feature', '--enable-image-png8', '--drop-console', 'log,info,debug',
 ], { cwd: ROOT, stdio: 'inherit' });
+
+try {
+  const { analyzeProject, formatCompactSummary } = require('./profile-build.js');
+  const report = analyzeProject(ROOT, { release: true });
+  console.log('\n' + formatCompactSummary(report));
+} catch (err) {
+  console.warn(`⚠ Build profile summary unavailable: ${err.message}`);
+}

@@ -45,15 +45,18 @@ types/kovo.d.ts           # JSX + hook + @system typings
 | `bun run dev` | watch mode; recompiles a file and every file that imports it |
 | `kovo dev --sim` | fast browser preview with toolkit rebuilds and live reload on save |
 | `kovo sim` | preview an existing toolkit build in the browser |
-| `bun run dev:emulator` | build, boot the Vela emulator, install and launch the app, then watch |
-| `bun run release` | optimized signed release (`--drop-console log,info,debug --enable-image-png8 --complete-feature`); needs `./sign/private.pem` + `certificate.pem` |
+| `bun run dev:emulator` | build, boot the Vela emulator, install and launch, then hot-redeploy `.rpk` on save (`--device <id>`, `--vvd <name>`, `--list-devices`, `--no-watch`) |
+| `kovo deploy` | deploy `.rpk` to a physical watch over LAN Wi-Fi QR (`--qr`, default) or USB/Wi-Fi ADB (`--adb`, `--serial`, `--dry-run`, `--list-devices`) |
+| `kovo profile` | report `.rpk` weight, page JS sizes, image decoded RGBA RAM, and ~8 MB QuickJS memory budget (`--json`, `--strict`, `--device <id>`) |
+| `bun run release` | optimized signed release (`--drop-console log,info,debug --enable-image-png8 --complete-feature`) + compact budget summary; needs `./sign/private.pem` + `certificate.pem` |
 | `bun test` | project tests, if any |
 
 **Verification loop (always):**
 
 1. `bun run build` → fix every `[kovo] …` warning.
 2. `bun run aiot:build` → must say `build success`; fix every `🟠` line (they are real runtime bugs: undefined variables, unsupported selectors…) **except** `please use AIoT-IDE`, an informational notice printed on every build. The log may show a `.temp_<project>` path; the final package is copied to `dist/`.
-3. If you can, `bun run dev:emulator` and look at the screen.
+3. Run `kovo profile` (or `kovo profile --strict --device <id>`) to check `.rpk` weight, image dimensions/RGBA RAM, and the ~8 MB QuickJS memory budget.
+4. If you can, `bun run dev:emulator` (or `kovo dev --sim`) and look at the screen.
 
 Release signing key (once, keep it forever — updates must use the same key; `sign/` is git-ignored):
 

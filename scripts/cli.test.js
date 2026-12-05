@@ -25,6 +25,8 @@ test('kovo prints the installed version and command help', () => {
     assert.match(stdout, /build \[--clean\]/);
     assert.match(stdout, /dev \[--sim\]/);
     assert.match(stdout, /dev:emulator/);
+    assert.match(stdout, /deploy \[--qr\|--adb\]/);
+    assert.match(stdout, /profile, analyze/);
     assert.match(stdout, /sim \[--dir/);
   }
 });
@@ -137,4 +139,39 @@ test('create-kovo-ux reads its version from package metadata', (t) => {
   const version = '9.8.7';
   fs.writeFileSync(path.join(project, 'package.json'), JSON.stringify({ ...pkg, version }));
   assert.equal(run(script, ['--version']).stdout.trim(), version);
+});
+
+test('kovo deploy --list-devices and dev:emulator --list-devices list watch profiles', () => {
+  const deployOut = run(cli, ['deploy', '--list-devices']).stdout;
+  assert.match(deployOut, /round-466/);
+  assert.match(deployOut, /band-212x520/);
+
+  const emuOut = run(cli, ['dev:emulator', '--list-devices']).stdout;
+  assert.match(emuOut, /round-466/);
+  assert.match(emuOut, /rect-432x514/);
+});
+
+test('kovo profile --json analyzes a project build and supports analyze alias', (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'kovo-profile-cli-'));
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(project, 'src'), { recursive: true });
+  fs.mkdirSync(path.join(project, 'build', 'pages', 'index'), { recursive: true });
+  fs.mkdirSync(path.join(project, 'dist'), { recursive: true });
+  fs.writeFileSync(path.join(project, 'src', 'manifest.json'), JSON.stringify({
+    package: 'com.example.cli',
+    name: 'CLI Profile Test',
+    versionName: '1.0.0',
+  }));
+  fs.writeFileSync(path.join(project, 'build', 'app.js'), 'module.exports = {};');
+  fs.writeFileSync(path.join(project, 'build', 'pages', 'index', 'index.js'), 'module.exports = { data: {} };');
+  fs.writeFileSync(path.join(project, 'dist', 'com.example.cli.debug.1.0.0.rpk'), Buffer.alloc(1024));
+
+  for (const subcommand of ['profile', 'analyze']) {
+    const { stdout } = run(cli, [subcommand, '--json', '--device', 'round-466'], project);
+    const report = JSON.parse(stdout);
+    assert.equal(report.status, 'ok');
+    assert.equal(report.package, 'com.example.cli');
+    assert.equal(report.rpk.filename, 'com.example.cli.debug.1.0.0.rpk');
+    assert.equal(report.memory.budgetBytes, 8 * 1024 * 1024);
+  }
 });

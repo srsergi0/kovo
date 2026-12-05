@@ -13,10 +13,17 @@ const help = `Usage: kovo <command> [options]
 
 Commands:
   build [--clean]                          Compile src-tsx/ into src/
-  dev [--sim] [--port <port>] [--open]      Watch src-tsx/ and optionally preview in a browser
-  dev:emulator, emulator                   Build and launch the Vela emulator
+  dev [--sim] [--port <port>] [--open]     Watch src-tsx/ and optionally preview in a browser
+  dev:emulator, emulator [options]         Boot the Vela emulator and hot-redeploy on save
+    --vvd <name> --device <id> --list-devices --no-watch
   sim [--dir <dir>] [--port <port>] [--open] Serve the browser simulator
-  aiot-build                               Build a debug package with AIoT Toolkit
+  deploy [--qr|--adb] [options]            Deploy an .rpk to a watch (QR/Wi-Fi) or ADB device
+    --device <id> --port <n> --host <ip> --serial <sn> --connect <ip:port>
+    --release --rpk <path> --build --dry-run --qr-target <page|rpk> --list-devices
+  profile, analyze [options]               Report .rpk weight, image RAM, and 8 MB QuickJS budget
+    --json --strict --device <id> --release --rpk <path>
+    --max-rpk-kb <n> --max-memory-mb <n> --max-image-kb <n> --no-color
+  aiot-build [--profile] [--device <id>]   Build a debug package with AIoT Toolkit
   release                                  Build a signed release package
   --version, -v                            Print the installed Kovo version
   --help, -h                               Show this help`;
@@ -64,9 +71,70 @@ async function main() {
       break;
     }
     case 'dev:emulator':
-    case 'emulator':
-      require('../scripts/dev-emulator.js');
+    case 'emulator': {
+      const { values } = parseArgs({ args, options: {
+        vvd: { type: 'string' },
+        device: { type: 'string' },
+        'list-devices': { type: 'boolean' },
+        'no-watch': { type: 'boolean' },
+      } });
+      const { runEmulatorCli } = require('../scripts/dev-emulator.js');
+      await runEmulatorCli({
+        root: projectRoot,
+        vvd: values.vvd,
+        device: values.device,
+        listDevices: Boolean(values['list-devices']),
+        watch: !values['no-watch'],
+      });
       break;
+    }
+    case 'deploy': {
+      const { values } = parseArgs({ args, options: {
+        qr: { type: 'boolean' },
+        adb: { type: 'boolean' },
+        device: { type: 'string' },
+        'list-devices': { type: 'boolean' },
+        port: { type: 'string' },
+        host: { type: 'string' },
+        serial: { type: 'string' },
+        connect: { type: 'string' },
+        release: { type: 'boolean' },
+        rpk: { type: 'string' },
+        build: { type: 'boolean' },
+        'dry-run': { type: 'boolean' },
+        'qr-target': { type: 'string' },
+      } });
+      const { runDeployCli } = require('../scripts/deploy.js');
+      await runDeployCli({
+        ...values,
+        root: projectRoot,
+      });
+      break;
+    }
+    case 'profile':
+    case 'analyze': {
+      const { values } = parseArgs({ args, options: {
+        json: { type: 'boolean' },
+        strict: { type: 'boolean' },
+        device: { type: 'string' },
+        release: { type: 'boolean' },
+        rpk: { type: 'string' },
+        'max-rpk-kb': { type: 'string' },
+        'max-memory-mb': { type: 'string' },
+        'max-image-kb': { type: 'string' },
+        'no-color': { type: 'boolean' },
+      } });
+      const { runProfileCli } = require('../scripts/profile-build.js');
+      runProfileCli({
+        ...values,
+        root: projectRoot,
+        maxRpkKB: values['max-rpk-kb'] === undefined ? undefined : Number(values['max-rpk-kb']),
+        maxMemoryMB: values['max-memory-mb'] === undefined ? undefined : Number(values['max-memory-mb']),
+        maxImageKB: values['max-image-kb'] === undefined ? undefined : Number(values['max-image-kb']),
+        noColor: Boolean(values['no-color']),
+      });
+      break;
+    }
     case 'sim': {
       const { values } = parseArgs({ args, options: {
         dir: { type: 'string' },
@@ -85,11 +153,19 @@ async function main() {
       break;
     }
     case 'aiot-build': {
+      const { values } = parseArgs({ args, options: {
+        profile: { type: 'boolean' },
+        device: { type: 'string' },
+      } });
       build();
       const aiot = require.resolve('aiot-toolkit/lib/bin.js', { paths: [projectRoot, __dirname] });
       const result = spawnSync(process.execPath, [aiot, 'build', '--complete-feature'], { stdio: 'inherit' });
       if (result.error) throw result.error;
       process.exitCode = result.status ?? 1;
+      if (result.status === 0 && values.profile) {
+        const { analyzeProject, formatCompactSummary } = require('../scripts/profile-build.js');
+        console.log('\n' + formatCompactSummary(analyzeProject(projectRoot, { device: values.device })));
+      }
       break;
     }
     case 'release':

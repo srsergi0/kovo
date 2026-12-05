@@ -1,6 +1,6 @@
 {
   "name": "kovo-ux",
-  "version": "0.4.0",
+  "version": "0.6.0",
   "description": "Compile React-style TSX into native Xiaomi Vela QuickApp .ux files — zero runtime overhead",
   "main": "scripts/babel-plugin-vela-ux.js",
   "files": [
@@ -34,10 +34,12 @@
     "url": "https://github.com/srsergi0/kovo/issues"
   },
   "scripts": {
-    "test": "node --test scripts/babel-plugin-vela-ux.test.js scripts/hpd.test.js scripts/react-semantics.test.js scripts/build-jsx.test.js scripts/template-sync.test.js scripts/simulator.test.js scripts/simulator-components.test.js scripts/simulator-widgets.test.js scripts/simulator-styles.test.js scripts/cli.test.js scripts/typings.test.js scripts/eslint-plugin-kovo.test.js",
+    "test": "node --test scripts/babel-plugin-vela-ux.test.js scripts/hpd.test.js scripts/react-semantics.test.js scripts/build-jsx.test.js scripts/template-sync.test.js scripts/simulator.test.js scripts/simulator-components.test.js scripts/simulator-widgets.test.js scripts/simulator-styles.test.js scripts/dev-emulator.test.js scripts/deploy.test.js scripts/profile-build.test.js scripts/cli.test.js scripts/typings.test.js scripts/eslint-plugin-kovo.test.js",
     "dev": "node scripts/dev.js",
     "dev:sim": "node scripts/dev.js --sim",
     "dev:emulator": "node scripts/dev-emulator.js",
+    "deploy": "node scripts/deploy.js",
+    "profile": "node scripts/profile-build.js",
     "build:copy": "node scripts/copy-static.js",
     "build:jsx": "node scripts/build-jsx.js",
     "build": "bun run build:copy && bun run build:jsx",

@@ -6,7 +6,7 @@
 const fs = require('fs');
 const path = require('path');
 
-const ROOT = path.resolve(__dirname, '..');
+const ROOT = path.resolve(process.env.KOVO_PROJECT_ROOT || path.join(__dirname, '..'));
 const SRC_TSX = path.join(ROOT, 'src-tsx');
 const SRC_OUT = path.join(ROOT, 'src');
 

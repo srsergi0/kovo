@@ -1,7 +1,5 @@
 #!/usr/bin/env node
 
-import * as p from '@clack/prompts';
-import pc from 'picocolors';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,7 +9,15 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const TEMPLATES_DIR = path.join(__dirname, 'templates');
 
-const VERSION = '0.1.0';
+const { version: VERSION } = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
+
+if (['--version', '-v'].includes(process.argv[2])) {
+  console.log(VERSION);
+  process.exit(0);
+}
+
+const p = await import('@clack/prompts');
+const { default: pc } = await import('picocolors');
 
 // ── Banner ──────────────────────────────────────────────────
 console.log();
@@ -100,22 +106,17 @@ const pkg = {
   description: `Xiaomi Vela smartwatch app built with Kovo`,
   private: true,
   scripts: {
-    test: 'bun test',
-    dev: 'node scripts/dev.js',
-    'dev:emulator': 'node scripts/dev-emulator.js',
-    'build:copy': 'node scripts/copy-static.js',
-    'build:jsx': 'node scripts/build-jsx.js',
-    build: 'bun run clean && bun run build:copy && bun run build:jsx',
-    'aiot:build': 'bun run build && aiot build --complete-feature',
-    release: 'node scripts/release.js',
+    dev: 'kovo dev',
+    'dev:emulator': 'kovo dev:emulator',
+    build: 'kovo build --clean',
+    'aiot:build': 'kovo aiot-build',
+    sim: 'kovo sim',
+    release: 'kovo release',
     clean: "node -e \"require('fs').rmSync('src',{recursive:true,force:true})\"",
   },
   devDependencies: {
     '@aiot-toolkit/velasim': '^0.1.26',
-    '@babel/core': '^7.24.0',
-    '@babel/preset-env': '^7.24.0',
-    '@babel/preset-react': '^7.24.0',
-    '@babel/preset-typescript': '^7.24.0',
+    'kovo-ux': '^0.3.0',
     'aiot-toolkit': '^2.0.5',
     typescript: '^5.4.0',
   },
@@ -135,11 +136,10 @@ fs.writeFileSync(path.join(targetDir, 'package.json'), JSON.stringify(pkg, null,
 s.stop('Project scaffolded!');
 
 // ── Install Dependencies ────────────────────────────────────
+const pm = detectPackageManager();
 if (installDeps) {
   const s2 = p.spinner();
 
-  // Detect package manager
-  const pm = detectPackageManager();
   s2.start(`Installing dependencies with ${pm}...`);
 
   try {
@@ -156,8 +156,8 @@ const relativeDir = path.relative(process.cwd(), targetDir) || '.';
 p.note(
   [
     `cd ${relativeDir}`,
-    installDeps ? '' : 'bun install',
-    'bun run dev:emulator',
+    installDeps ? '' : `${pm} install`,
+    `${pm} run dev:emulator`,
     '',
     'Using an AI coding agent? AGENTS.md (and CLAUDE.md) in the',
     'project tell it everything Kovo and the watch support.',
@@ -197,6 +197,7 @@ function detectPackageManager() {
   if (ua.startsWith('bun')) return 'bun';
   if (ua.startsWith('pnpm')) return 'pnpm';
   if (ua.startsWith('yarn')) return 'yarn';
+  if (ua.startsWith('npm/')) return 'npm';
 
   // Check if bun exists on PATH
   try {

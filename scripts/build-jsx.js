@@ -14,7 +14,7 @@ const path = require('path');
 const parser = require('@babel/parser');
 const { buildUxContent, compileScriptModule, resolveSourceFile, sourceCandidates } = require('./babel-plugin-vela-ux.js');
 
-const ROOT = path.resolve(__dirname, '..');
+const ROOT = path.resolve(process.env.KOVO_PROJECT_ROOT || path.join(__dirname, '..'));
 const SRC_TSX = path.join(ROOT, 'src-tsx');
 const SRC_OUT = path.join(ROOT, 'src');
 

@@ -4,6 +4,7 @@
   "description": "Compile React-style TSX into native Xiaomi Vela QuickApp .ux files — zero runtime overhead",
   "main": "scripts/babel-plugin-vela-ux.js",
   "files": [
+    "bin/",
     "scripts/",
     "types/",
     "babel.config.js",
@@ -33,7 +34,7 @@
     "url": "https://github.com/srsergi0/kovo/issues"
   },
   "scripts": {
-    "test": "node --test scripts/babel-plugin-vela-ux.test.js scripts/hpd.test.js scripts/react-semantics.test.js scripts/build-jsx.test.js scripts/template-sync.test.js scripts/simulator.test.js",
+    "test": "node --test scripts/babel-plugin-vela-ux.test.js scripts/hpd.test.js scripts/react-semantics.test.js scripts/build-jsx.test.js scripts/template-sync.test.js scripts/simulator.test.js scripts/cli.test.js",
     "dev": "node scripts/dev.js",
     "dev:emulator": "node scripts/dev-emulator.js",
     "build:copy": "node scripts/copy-static.js",
@@ -50,11 +51,21 @@
   },
   "devDependencies": {
     "@aiot-toolkit/velasim": "^0.1.26",
+    "aiot-toolkit": "^2.0.5",
+    "typescript": "^5.4.0"
+  },
+  "bin": {
+    "kovo": "bin/kovo.js"
+  },
+  "types": "types/kovo.d.ts",
+  "dependencies": {
     "@babel/core": "^7.24.0",
     "@babel/preset-env": "^7.24.0",
     "@babel/preset-react": "^7.24.0",
     "@babel/preset-typescript": "^7.24.0",
-    "aiot-toolkit": "^2.0.5",
-    "typescript": "^5.4.0"
+    "@babel/generator": "^7.24.0",
+    "@babel/parser": "^7.24.0",
+    "@babel/traverse": "^7.24.0",
+    "@babel/types": "^7.24.0"
   }
 }

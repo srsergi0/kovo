@@ -27,6 +27,7 @@ console.log('\x1b[36m%s\x1b[0m', '⚡ Kovo Dev Server starting...');
 
 // 1. Initial build
 try {
+  require('./copy-static.js').main();
   fullBuild();
   console.log('\x1b[32m%s\x1b[0m', '✓ Initial build completed successfully.\n');
 } catch (err) {

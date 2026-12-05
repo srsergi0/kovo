@@ -11,5 +11,5 @@
     "isolatedModules": true,
     "allowSyntheticDefaultImports": true
   },
-  "include": ["src-tsx/**/*", "types/**/*", "scripts/**/*"]
+  "include": ["src-tsx/**/*", "types/**/*", "node_modules/kovo-ux/types/kovo.d.ts"]
 }

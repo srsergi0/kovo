@@ -8,3 +8,4 @@ dist/
 bun.lock
 package-lock.json
 sign/
+.kovo-watch.json

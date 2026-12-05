@@ -132,7 +132,7 @@ kovo dev:emulator --no-watch
 
 ## ⌚ 3. Deploying to Physical Xiaomi Smartwatches (`kovo deploy`)
 
-Xiaomi smartwatches do not have USB ports — physical watch deployment uses your **Android phone (Mi Fitness Developer Tools) as a Bluetooth bridge** over your local Wi-Fi network. `kovo deploy` also supports direct **ADB deployment** for emulators and ADB-capable devices.
+Xiaomi smartwatches do not have USB ports — physical watch deployment uses either **AstroBox over PC Bluetooth** (`--astrobox`) or your **Android phone (Mi Fitness Developer Tools) as a Bluetooth bridge** over your local Wi-Fi network (`--qr`, default). `kovo deploy` also supports direct **ADB deployment** (`--adb`) for emulators and ADB-capable devices.
 
 ### Prerequisites (QR / Bluetooth Bridge)
 
@@ -157,6 +157,66 @@ kovo deploy --release --port 8090
 - `GET /manifest.json` — Package metadata JSON
 
 Scan the QR code with your phone, download the `.rpk`, and push it to your watch via **Mi Fitness → Developer Tools → Install RPK**.
+
+### Deploy via AstroBox (Direct PC Bluetooth to Physical Watches)
+
+Install [AstroBox](https://astrobox.online) (`v2.2+`), enable **Local API** (`127.0.0.1:10721`) in AstroBox Settings, and install `astrobox-cli` with **Local API v2** support:
+
+```bash
+# Note: npm astrobox-cli@0.1.5 still targets the legacy API and returns 404 on AstroBox v2.2+.
+# Until a newer npm release lands, build & install from GitHub main:
+git clone --depth 1 https://github.com/AstralSightStudios/AstroBoxCli.git /tmp/AstroBoxCli
+cd /tmp/AstroBoxCli && npm install && npm run build && npm install -g "$(npm pack)"
+```
+
+Then push your `.rpk` directly from the terminal over PC Bluetooth:
+
+```bash
+# Build and install directly onto the watch connected in AstroBox
+kovo deploy --astrobox --build
+
+# Auto-connect your saved watch (~/.config/kovo/watch.json) and queue install
+kovo deploy --astrobox --astrobox-connect --build --no-wait
+
+# Check compatibility against Watch S4, or target a specific AstroBox device address
+kovo deploy --astrobox --device round-466 --astrobox-device 3C:AF:B7:ED:C6:92
+
+# Preview the exact commands without executing (AuthKey is always redacted)
+kovo deploy --astrobox --astrobox-connect --dry-run
+```
+
+The first time `astrobox-cli` talks to AstroBox Local API v2, approve the Ed25519 pairing prompt inside the AstroBox window (credentials are stored in `~/.config/astrobox-cli/credentials.json`).
+
+#### Fast Reconnect Profile (`~/.config/kovo/watch.json`)
+
+To skip manual re-entry on future sessions, store your watch profile **outside the repository** at `~/.config/kovo/watch.json` (`chmod 600`; never commit AuthKeys to git):
+
+```json
+{
+  "name": "REDMI Watch 5",
+  "addr": "AA:BB:CC:DD:EE:FF",
+  "authkey": "<32-char-hex-from-Mi-Fitness>",
+  "kind": "xiaomi",
+  "connectType": "SPP",
+  "sarVersion": "2"
+}
+```
+
+You can also override fields via environment variables (`KOVO_WATCH_NAME`, `KOVO_WATCH_MAC`, `KOVO_WATCH_AUTHKEY`, `KOVO_WATCH_KIND`, `KOVO_WATCH_TRANSPORT`, `KOVO_WATCH_SAR_VERSION`) or `--watch-config <path>`.
+
+#### Field Notes & Troubleshooting (Verified on macOS + Redmi Watch 5)
+
+| Problem | Cause | Fix |
+| :--- | :--- | :--- |
+| `404 route not found` from `astrobox-cli` | npm `astrobox-cli@0.1.5` calls legacy routes; AstroBox v2.2+ requires **Local API v2** (Ed25519 + Bearer). | Build & install `astrobox-cli` from `AstralSightStudios/AstroBoxCli` `main` (see snippet above). |
+| `Could not reach AstroBox at 127.0.0.1:10721` even when AstroBox is open | Launching AstroBox via `open -a` on macOS can trigger `ServerLink: failed to bind listener: Address already in use (os error 48)`. Local API is enabled by default when opened normally. | Quit AstroBox (`Cmd+Q`) and launch **AstroBox.app manually** from Spotlight/Finder. |
+| First `device connect` times out (`exceeded the deadline`) | On macOS, Bluetooth Classic SPP (`--connectType SPP --sarVersion 2`) pairs the watch on the first attempt and can time out on SAR L1 while macOS switches HFP audio. (BLE on macOS hides hardware MACs behind per-Mac UUIDs.) | Disconnect the watch from your phone first (watches accept one active host). Run `device connect` a second time — `--astrobox-connect` retries automatically once. |
+| Transfer stalls at `0%` or AstroBox crashes (`local_api.rs:165`) | Two triggers on AstroBox v2.2.6: (1) sending `install` in the exact same second as `device connect` while initial `Status`/`Storage` queries run, or leaving the macOS `"Where is use_default?"` modal notification dialog open; (2) `--wait` polling can hit an upstream Tokio panic in `local_api.rs:165`. | Pass `--no-wait` (`kovo deploy --astrobox --astrobox-connect --build --no-wait`), click **Cancel** immediately if macOS shows `"Where is use_default?"`, and verify completion via `astrobox-cli device app list`. `--astrobox-connect` automatically waits 2.5 s after a fresh connect before pushing. |
+| Watch stops answering `L1StartReq` after a failed transfer | An interrupted SAR L1 transfer can wedge the watch's Bluetooth stack until reset. | Reboot the watch, restart AstroBox manually, verify `astrobox-cli device data` answers cleanly, then run `kovo deploy --astrobox --no-wait`. |
+
+- **Global vs. CN firmware support:** Many Global stock firmwares (e.g. Redmi Watch 4/5 Global stock, Band 8/9 Global) disable Xiaomi's `THIRDPARTY_APP` service (Protobuf type `20`), causing `.rpk` installs to time out or return `errorCode = -6`. Direct `.rpk` sideloading via AstroBox requires a device/firmware that exposes `THIRDPARTY_APP` (such as CN firmware, Watch S-series dev/CN builds, or a compatible community regional mod like m0tral's).
+- **Extracting `MAC` and `AuthKey` from Mi Fitness logs:** Export logs from Mi Fitness (or inspect `Android/data/com.xiaomi.wearable/files/log/XiaomiFit.device.log*`), find `loadBindDeviceList` → `Detail(mac=..., token=..., encryptKey=...)`. On modern Xiaomi/Redmi Vela watches (e.g., Redmi Watch 5 `miwear.watch.o65w` / `M2427W1`), `token` and `encryptKey` are identical 32-character hex strings and serve as the Bluetooth `authkey`.
+- **Verify installation from the terminal:** Run `astrobox-cli device app list` to confirm your package (`com.example.kovo`, etc.) is installed on the watch.
 
 ### Deploy via ADB (Emulators / USB / Wi-Fi ADB)
 

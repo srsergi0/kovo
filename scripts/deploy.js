@@ -492,6 +492,149 @@ function deployViaAdb({
   return { serial, commands, dryRun, artifact, warnings };
 }
 
+function defaultWatchConfigPath() {
+  return path.join(os.homedir(), '.config', 'kovo', 'watch.json');
+}
+
+function loadAstroboxWatchConfig({ watchConfig, env = process.env } = {}) {
+  const configPath = watchConfig ? path.resolve(watchConfig) : (env.KOVO_WATCH_CONFIG || defaultWatchConfigPath());
+  let fileConfig = {};
+  if (fs.existsSync(configPath)) {
+    try {
+      fileConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    } catch (error) {
+      throw new Error(`Cannot parse watch config at ${configPath}: ${error.message}`, { cause: error });
+    }
+  } else if (watchConfig) {
+    throw new Error(`Watch config file not found: ${configPath}`);
+  }
+  const addr = env.KOVO_WATCH_MAC || fileConfig.addr || fileConfig.mac;
+  const authkey = env.KOVO_WATCH_AUTHKEY || fileConfig.authkey || fileConfig.token || fileConfig.encryptKey;
+  if (!addr || !authkey) {
+    throw new Error(
+      `Missing watch credentials for --astrobox-connect. Create ${configPath} with {"name","addr","authkey"} (chmod 600) or set KOVO_WATCH_MAC and KOVO_WATCH_AUTHKEY.`
+    );
+  }
+  return {
+    configPath,
+    name: env.KOVO_WATCH_NAME || fileConfig.name || 'Xiaomi Watch',
+    addr: String(addr).toUpperCase(),
+    authkey: String(authkey).trim(),
+    kind: env.KOVO_WATCH_KIND || fileConfig.kind || 'xiaomi',
+    connectType: env.KOVO_WATCH_TRANSPORT || fileConfig.connectType || 'SPP',
+    sarVersion: String(env.KOVO_WATCH_SAR_VERSION || fileConfig.sarVersion || '2'),
+  };
+}
+
+function formatAstroboxCommand(args) {
+  const safe = [];
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--authkey' && i + 1 < args.length) {
+      safe.push('--authkey', '<REDACTED>');
+      i++;
+    } else {
+      safe.push(/\s/.test(args[i]) ? JSON.stringify(args[i]) : args[i]);
+    }
+  }
+  return `astrobox-cli ${safe.join(' ')}`;
+}
+
+async function deployViaAstrobox({
+  root, rpk, release, device, astroboxDevice, astroboxConnect = false, watchConfig, wait = true, dryRun = false,
+  settleMs = 2500,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  execAstrobox = (args) => execFileSync(process.platform === 'win32' ? 'astrobox-cli.cmd' : 'astrobox-cli', args, { stdio: 'inherit' }),
+  execAstroboxCapture = (args) => execFileSync(process.platform === 'win32' ? 'astrobox-cli.cmd' : 'astrobox-cli', args, { encoding: 'utf8' }),
+  logger = console,
+} = {}) {
+  const artifact = resolveRpkArtifact({ root, rpk, release });
+  const { warnings } = deploymentCompatibility(artifact, device);
+  const args = ['install', artifact.rpkPath];
+  if (astroboxDevice) args.push('--device', astroboxDevice);
+  if (wait) args.push('--wait');
+
+  let connectArgs = null;
+  let watchProfile = null;
+  if (astroboxConnect) {
+    watchProfile = loadAstroboxWatchConfig({ watchConfig });
+    connectArgs = [
+      'device', 'connect',
+      '--name', watchProfile.name,
+      '--addr', watchProfile.addr,
+      '--kind', watchProfile.kind,
+      '--connectType', watchProfile.connectType,
+      '--sarVersion', watchProfile.sarVersion,
+      '--authkey', watchProfile.authkey,
+    ];
+  }
+
+  warnings.forEach((warning) => (logger.warn ?? logger.log).call(logger, warning));
+  if (dryRun) {
+    if (connectArgs) logger.log(formatAstroboxCommand(connectArgs));
+    logger.log(formatAstroboxCommand(args));
+    return {
+      command: args,
+      connectCommand: connectArgs ? connectArgs.map((arg, idx, arr) => arr[idx - 1] === '--authkey' ? '<REDACTED>' : arg) : null,
+      dryRun: true, wait, astroboxDevice: astroboxDevice ?? null, artifact, warnings,
+    };
+  }
+
+  if (connectArgs) {
+    let alreadyConnected = false;
+    try {
+      const status = execAstroboxCapture(['status']);
+      alreadyConnected = status.toUpperCase().includes(watchProfile.addr) && /\[connected\]/i.test(status);
+    } catch {
+      // Fall through to connect attempt so real errors surface clearly.
+    }
+    if (alreadyConnected) {
+      logger.log(`Watch ${watchProfile.name} (${watchProfile.addr}) is already connected in AstroBox.`);
+    } else {
+      logger.log(`Connecting ${watchProfile.name} (${watchProfile.addr}) via ${watchProfile.connectType} (SAR v${watchProfile.sarVersion})...`);
+      try {
+        execAstrobox(connectArgs);
+      } catch (error) {
+        if (error.code === 'ENOENT') {
+          throw new Error('astrobox-cli was not found. Install it from AstralSightStudios/AstroBoxCli (Local API v2) and open AstroBox.', { cause: error });
+        }
+        // On macOS, the first SPP connect pairs the watch and can exceed the 15s L1 deadline; a single retry succeeds immediately.
+        if (/exceeded the deadline/i.test(error.message || '')) {
+          logger.log('Initial Bluetooth SPP pairing timed out; retrying connection once...');
+          execAstrobox(connectArgs);
+        } else {
+          const safeMessage = String(error.message || '').replace(/(--authkey\s+)\S+/gi, '$1<REDACTED>');
+          throw new Error(`astrobox-cli device connect failed: ${safeMessage}`, { cause: error });
+        }
+      }
+      if (settleMs > 0) {
+        logger.log(`Waiting ${(settleMs / 1000).toFixed(1)}s for Bluetooth SAR session to settle...`);
+        await sleep(settleMs);
+      }
+    }
+  }
+
+  logger.log(`Installing ${artifact.fileName} (${(artifact.sizeBytes / 1024).toFixed(2)} KB) via AstroBox...`);
+  try {
+    execAstrobox(args);
+  } catch (error) {
+    if (error.code === 'ENOENT') {
+      throw new Error('astrobox-cli was not found. Install it with "npm install -g astrobox-cli" and open AstroBox with your watch connected.', { cause: error });
+    }
+    throw new Error(
+      `astrobox-cli install failed (make sure AstroBox is open, your watch is connected, and try --no-wait on AstroBox v2.2.6): ${error.message}`,
+      { cause: error }
+    );
+  }
+  logger.log(wait
+    ? `Installed ${artifact.packageName} via AstroBox`
+    : `Queued ${artifact.packageName} in AstroBox`);
+  return {
+    command: args,
+    connectCommand: connectArgs ? connectArgs.map((arg, idx, arr) => arr[idx - 1] === '--authkey' ? '<REDACTED>' : arg) : null,
+    dryRun: false, wait, astroboxDevice: astroboxDevice ?? null, artifact, warnings,
+  };
+}
+
 function buildForDeploy(root, release) {
   root = path.resolve(root);
   const scriptOptions = { cwd: root, env: { ...process.env, KOVO_PROJECT_ROOT: root }, stdio: 'inherit' };
@@ -507,17 +650,30 @@ function buildForDeploy(root, release) {
 }
 
 async function runDeployCli(options = {}) {
-  const { root = process.cwd(), logger = console, adb, qr, build, release } = options;
+  const { root = process.cwd(), logger = console, adb, qr, astrobox, build, release } = options;
   const dryRun = options.dryRun ?? options['dry-run'];
+  const astroboxDevice = options.astroboxDevice ?? options['astrobox-device'];
+  const astroboxConnect = Boolean(options.astroboxConnect ?? options['astrobox-connect']);
+  const watchConfig = options.watchConfig ?? options['watch-config'];
+  const noWait = options.noWait ?? options['no-wait'];
   if (options.listDevices ?? options['list-devices']) {
     logger.log(formatDeviceTable());
     return;
   }
-  if (adb && qr) throw new Error('Choose one deployment mode: --qr or --adb');
-  if (!adb && dryRun) throw new Error('--dry-run requires --adb');
+  const modes = [qr, adb, astrobox].filter(Boolean).length;
+  if (modes > 1) throw new Error('Choose one deployment mode: --qr, --adb, or --astrobox');
+  if (!adb && !astrobox && dryRun) throw new Error('--dry-run requires --adb or --astrobox');
   if (!adb && (options.serial || options.connect)) throw new Error('--serial and --connect require --adb');
+  if (!astrobox && (astroboxDevice || astroboxConnect || watchConfig || noWait)) {
+    throw new Error('--astrobox-device, --astrobox-connect, --watch-config, and --no-wait require --astrobox');
+  }
   if (build && !dryRun) buildForDeploy(root, release);
   if (adb) return deployViaAdb({ ...options, root, logger, dryRun });
+  if (astrobox) {
+    return deployViaAstrobox({
+      ...options, root, logger, dryRun, astroboxDevice, astroboxConnect, watchConfig, wait: !noWait,
+    });
+  }
   const port = typeof options.port === 'string' && /^\d+$/.test(options.port) ? Number(options.port) : options.port;
   const result = await startQrDeployServer({ ...options, root, logger, port, qrTarget: options.qrTarget ?? options['qr-target'] });
   const shutdown = () => result.close().catch((error) => {
@@ -538,7 +694,12 @@ if (require.main === module) {
     const { values } = parseArgs({ options: {
       qr: { type: 'boolean' },
       adb: { type: 'boolean' },
+      astrobox: { type: 'boolean' },
       device: { type: 'string' },
+      'astrobox-device': { type: 'string' },
+      'astrobox-connect': { type: 'boolean' },
+      'watch-config': { type: 'string' },
+      'no-wait': { type: 'boolean' },
       'list-devices': { type: 'boolean' },
       port: { type: 'string' },
       host: { type: 'string' },
@@ -559,5 +720,6 @@ if (require.main === module) {
 
 module.exports = {
   resolveRpkArtifact, encodeQrMatrix, renderQrTerminal, renderQrSvg, detectLanIp,
-  startQrDeployServer, parseAdbDevices, deployViaAdb, runDeployCli,
+  startQrDeployServer, parseAdbDevices, deployViaAdb, loadAstroboxWatchConfig,
+  deployViaAstrobox, runDeployCli,
 };

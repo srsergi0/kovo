@@ -17,8 +17,9 @@ Commands:
   dev:emulator, emulator [options]         Boot the Vela emulator and hot-redeploy on save
     --vvd <name> --device <id> --list-devices --no-watch
   sim [--dir <dir>] [--port <port>] [--open] Serve the browser simulator
-  deploy [--qr|--adb] [options]            Deploy an .rpk to a watch (QR/Wi-Fi) or ADB device
+  deploy [--qr|--adb|--astrobox] [options] Deploy an .rpk via QR/Wi-Fi, ADB, or AstroBox Bluetooth
     --device <id> --port <n> --host <ip> --serial <sn> --connect <ip:port>
+    --astrobox-device <addr> --astrobox-connect --watch-config <file> --no-wait
     --release --rpk <path> --build --dry-run --qr-target <page|rpk> --list-devices
   profile, analyze [options]               Report .rpk weight, image RAM, and 8 MB QuickJS budget
     --json --strict --device <id> --release --rpk <path>
@@ -92,7 +93,12 @@ async function main() {
       const { values } = parseArgs({ args, options: {
         qr: { type: 'boolean' },
         adb: { type: 'boolean' },
+        astrobox: { type: 'boolean' },
         device: { type: 'string' },
+        'astrobox-device': { type: 'string' },
+        'astrobox-connect': { type: 'boolean' },
+        'watch-config': { type: 'string' },
+        'no-wait': { type: 'boolean' },
         'list-devices': { type: 'boolean' },
         port: { type: 'string' },
         host: { type: 'string' },

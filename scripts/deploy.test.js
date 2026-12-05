@@ -7,7 +7,8 @@ const { createHash } = require('node:crypto');
 const { DEVICE_PROFILES, getDeviceProfile, listDeviceProfiles, formatDeviceTable, checkDeviceCompatibility } = require('./devices.js');
 const {
   resolveRpkArtifact, encodeQrMatrix, renderQrTerminal, renderQrSvg, detectLanIp,
-  startQrDeployServer, parseAdbDevices, deployViaAdb, runDeployCli,
+  startQrDeployServer, parseAdbDevices, deployViaAdb, loadAstroboxWatchConfig,
+  deployViaAstrobox, runDeployCli,
 } = require('./deploy.js');
 
 const logger = { log() {}, warn() {} };
@@ -189,6 +190,135 @@ test('serves phone page, metadata and identical RPK downloads and closes cleanly
   assert.equal(logs.filter((line) => line.startsWith('Downloaded')).length, 2);
   await deploy.close();
   assert.equal(deploy.server.listening, false);
+});
+
+test('AstroBox deploys directly with --wait, optional device target, dry-run, and clear errors', async (t) => {
+  const root = project(t);
+  const rpkPath = path.join(root, 'dist', debugName);
+  const calls = [];
+  const logs = [];
+  const result = await deployViaAstrobox({
+    root,
+    device: 'band-212x520',
+    astroboxDevice: '3C:AF:B7:ED:C6:92',
+    execAstrobox(args) { calls.push(args); },
+    logger: { log: (line) => logs.push(line), warn: (line) => logs.push(line) },
+  });
+  assert.deepEqual(calls, [['install', rpkPath, '--device', '3C:AF:B7:ED:C6:92', '--wait']]);
+  assert.equal(result.dryRun, false);
+  assert.equal(result.wait, true);
+  assert.equal(result.astroboxDevice, '3C:AF:B7:ED:C6:92');
+  assert.ok(result.warnings.some((warning) => warning.includes('@system.fetch')));
+
+  const dry = await deployViaAstrobox({
+    root,
+    wait: false,
+    dryRun: true,
+    execAstrobox: () => assert.fail('dry run called astrobox-cli'),
+    logger: { log: (line) => logs.push(line) },
+  });
+  assert.deepEqual(dry.command, ['install', rpkPath]);
+  assert.equal(dry.dryRun, true);
+  assert.equal(dry.wait, false);
+  assert.ok(logs.at(-1).includes(`astrobox-cli install`));
+
+  await assert.rejects(() => deployViaAstrobox({
+    root, logger,
+    execAstrobox() {
+      const error = new Error('spawn ENOENT');
+      error.code = 'ENOENT';
+      throw error;
+    },
+  }), /npm install -g astrobox-cli/);
+
+  await assert.rejects(() => deployViaAstrobox({
+    root, logger,
+    execAstrobox() { throw new Error('Could not reach AstroBox'); },
+  }), /make sure AstroBox is open.*--no-wait/);
+});
+
+test('runDeployCli validates --astrobox mode and flag combinations', async (t) => {
+  const root = project(t);
+  await assert.rejects(() => runDeployCli({ root, qr: true, astrobox: true, logger }), /Choose one deployment mode/);
+  await assert.rejects(() => runDeployCli({ root, adb: true, astrobox: true, logger }), /Choose one deployment mode/);
+  await assert.rejects(() => runDeployCli({ root, dryRun: true, logger }), /--dry-run requires --adb or --astrobox/);
+  await assert.rejects(() => runDeployCli({ root, noWait: true, logger }), /require --astrobox/);
+  await assert.rejects(() => runDeployCli({ root, astroboxDevice: 'AA:BB', logger }), /require --astrobox/);
+
+  const res = await runDeployCli({ root, astrobox: true, dryRun: true, noWait: true, logger });
+  assert.equal(res.dryRun, true);
+  assert.equal(res.wait, false);
+  assert.deepEqual(res.command, ['install', path.join(root, 'dist', debugName)]);
+});
+
+test('AstroBox --astrobox-connect loads watch config, redacts AuthKey, skips connected, settles, and retries once on SPP deadline', async (t) => {
+  const root = project(t);
+  const cfgPath = path.join(root, 'watch.json');
+  const secretKey = '0123456789abcdef0123456789abcdef';
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    name: 'REDMI Watch 5',
+    addr: 'aa:bb:cc:dd:ee:ff',
+    token: secretKey,
+    sarVersion: '2',
+  }));
+
+  const loaded = loadAstroboxWatchConfig({ watchConfig: cfgPath, env: {} });
+  assert.equal(loaded.addr, 'AA:BB:CC:DD:EE:FF');
+  assert.equal(loaded.authkey, secretKey);
+  assert.equal(loaded.connectType, 'SPP');
+
+  // Dry-run logs both connect & install commands with AuthKey redacted.
+  const dryLogs = [];
+  const dry = await deployViaAstrobox({
+    root, astroboxConnect: true, watchConfig: cfgPath, dryRun: true, wait: false,
+    execAstrobox: () => assert.fail('dry run called astrobox-cli'),
+    logger: { log: (line) => dryLogs.push(line) },
+  });
+  assert.ok(dryLogs[0].includes('--authkey <REDACTED>'));
+  assert.ok(!dryLogs.join('\n').includes(secretKey));
+  assert.ok(dry.connectCommand.includes('<REDACTED>'));
+
+  // Already connected skips device connect and settle delay.
+  const skipCalls = [];
+  let sleptMs = 0;
+  await deployViaAstrobox({
+    root, astroboxConnect: true, watchConfig: cfgPath, wait: false, logger,
+    sleep: async (ms) => { sleptMs += ms; },
+    execAstroboxCapture: () => 'AstroBox: connected\n- REDMI Watch 5 (AA:BB:CC:DD:EE:FF) [connected]\n',
+    execAstrobox: (args) => skipCalls.push(args),
+  });
+  assert.equal(skipCalls.length, 1);
+  assert.equal(skipCalls[0][0], 'install');
+  assert.equal(sleptMs, 0);
+
+  // Retries once when first macOS SPP pairing hits deadline timeout, then waits settleMs before install.
+  const retryCalls = [];
+  let connectAttempts = 0;
+  await deployViaAstrobox({
+    root, astroboxConnect: true, watchConfig: cfgPath, wait: false, logger,
+    settleMs: 2500,
+    sleep: async (ms) => { sleptMs += ms; retryCalls.push(`sleep:${ms}`); },
+    execAstroboxCapture: () => 'AstroBox: connected\nDevices: 0\n',
+    execAstrobox(args) {
+      retryCalls.push(args[0]);
+      if (args[0] === 'device' && ++connectAttempts === 1) {
+        throw new Error('Error: device connect exceeded the deadline');
+      }
+    },
+  });
+  assert.deepEqual(retryCalls, ['device', 'device', 'sleep:2500', 'install']);
+  assert.equal(sleptMs, 2500);
+
+  // Redacts authkey if device connect throws an error containing the raw CLI command.
+  await assert.rejects(() => deployViaAstrobox({
+    root, astroboxConnect: true, watchConfig: cfgPath, wait: false, logger,
+    execAstroboxCapture: () => 'Devices: 0\n',
+    execAstrobox() { throw new Error(`Command failed: astrobox-cli device connect --authkey ${secretKey}`); },
+  }), (error) => {
+    assert.match(error.message, /--authkey <REDACTED>/);
+    assert.ok(!error.message.includes(secretKey));
+    return true;
+  });
 });
 
 const adbDevices = 'List of devices attached\r\noff\toffline\r\nunauth\tunauthorized\r\nwatch\tdevice\r\n';

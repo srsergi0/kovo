@@ -210,28 +210,51 @@ type MenuProps = CommonProps & VelaDirectives & {
 
 // React Hooks module
 declare module 'kovo-ux' {
-  export function useState<T>(initialState: T | (() => T)): [T, (newState: T | ((prev: T) => T)) => void];
-  export function useState<T = undefined>(): [T | undefined, (newState: T | undefined | ((prev: T | undefined) => T | undefined)) => void];
-  export function useEffect(effect: () => void | (() => void), deps?: readonly unknown[]): void;
+  export type SetState<T> = (newState: T | ((prev: T) => T)) => void;
+  export type Reducer<S, A> = (prevState: S, action: A) => S;
+  export type Dispatch<A> = (action: A) => void;
+  export type ScreenShape = "circle" | "rect" | "pill-shaped";
+  export interface ScreenShapeInfo {
+    shape: ScreenShape;
+    width: number;
+    height: number;
+    isCircle: boolean;
+    isRect: boolean;
+    isPill: boolean;
+  }
+
+  export function useState<T>(initialState: T | (() => T)): [T, SetState<T>];
+  export function useState<T = undefined>(): [T | undefined, SetState<T | undefined>];
+  export function useReducer<S, A>(reducer: Reducer<S, A>, initialState: S): [S, Dispatch<A>];
+  export function useReducer<S, A, I>(reducer: Reducer<S, A>, initialArg: I, init: (arg: I) => S): [S, Dispatch<A>];
+  export function useAppStore<T>(key: string, initialValue: T): [T, SetState<T>];
+  export function useAppStore<T = undefined>(key: string): [T | undefined, SetState<T | undefined>];
+  export function useScreenShape(): ScreenShapeInfo;
+  export function useEffect(effect: () => void | (() => void) | Promise<void>, deps?: readonly unknown[]): void;
   export function useRef<T>(initialValue: T): { current: T };
   export function useRef<T = undefined>(): { current: T | undefined };
   export function useCallback<T extends (...args: any[]) => any>(callback: T, deps: readonly unknown[]): T;
   export function useMemo<T>(factory: () => T, deps: readonly unknown[]): T;
-  export function useLayoutEffect(effect: () => void | (() => void), deps?: readonly unknown[]): void;
+  export function useLayoutEffect(effect: () => void | (() => void) | Promise<void>, deps?: readonly unknown[]): void;
+}
+
+declare module 'kovo' {
+  export * from 'kovo-ux';
+}
+
+declare module 'vela-jsx' {
+  export * from 'kovo-ux';
 }
 
 declare module 'react' {
-  export function useState<T>(initialState: T | (() => T)): [T, (newState: T | ((prev: T) => T)) => void];
-  export function useState<T = undefined>(): [T | undefined, (newState: T | undefined | ((prev: T | undefined) => T | undefined)) => void];
-  export function useEffect(effect: () => void | (() => void), deps?: readonly unknown[]): void;
-  export function useRef<T>(initialValue: T): { current: T };
-  export function useRef<T = undefined>(): { current: T | undefined };
-  export function useCallback<T extends (...args: any[]) => any>(callback: T, deps: readonly unknown[]): T;
-  export function useMemo<T>(factory: () => T, deps: readonly unknown[]): T;
-  export function useLayoutEffect(effect: () => void | (() => void), deps?: readonly unknown[]): void;
+  export * from 'kovo-ux';
   const React: any;
   export default React;
 }
+
+declare module '*.css' {}
+declare module '*.less' {}
+declare module '*.scss' {}
 
 declare namespace JSX {
   interface Element {}

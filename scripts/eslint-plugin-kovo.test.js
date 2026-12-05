@@ -30,16 +30,28 @@ function verify(name, code, count, message) {
 }
 
 const unsupportedHooks = [
-  'useContext', 'useReducer', 'useImperativeHandle', 'useId', 'useTransition',
+  'useContext', 'useImperativeHandle', 'useId', 'useTransition',
   'useDeferredValue', 'useSyncExternalStore', 'useInsertionEffect', 'useOptimistic',
   'useActionState', 'useFormStatus',
 ];
 
 test('unsupported-hooks allows built-in compiler hooks and custom hooks', () => {
   verify('unsupported-hooks', 'useState(); useEffect(); useRef(); useMemo(); useCallback(); React.useLayoutEffect(); useCounter();', 0);
+  verify('unsupported-hooks', 'useReducer(reducer, 0); React.useReducer(reducer, 0);', 0);
   for (const hook of unsupportedHooks) {
     verify('unsupported-hooks', hook + '(); React.' + hook + '();', 2, new RegExp(hook));
   }
+});
+
+test('async effects report cleanup returns in their own function scope', () => {
+  const rule = 'no-async-effect-cleanup';
+  verify(rule, 'useEffect(async () => { await load(); return () => dispose(); }, []);', 1, /cleanup function/);
+  verify(rule, 'React.useLayoutEffect(async function () { if (ready) return function () {}; }, []);', 1);
+  verify(rule, 'useEffect(async () => () => dispose(), []);', 1);
+  verify(rule, 'useEffect(async () => { await load(); }, []);', 0);
+  verify(rule, 'useEffect(async () => { function nested() { return () => dispose(); } await load(); }, []);', 0);
+  verify(rule, 'useLayoutEffect(() => { return () => dispose(); }, []);', 0);
+  verify(rule, 'other(async () => { return () => dispose(); });', 0);
 });
 
 test('no-spread-attributes reports only JSX spreads', () => {
@@ -101,6 +113,7 @@ test('recommended enables each current rule once with appropriate severity', () 
     .filter(name => name !== 'no-key-prop').map(name => 'kovo/' + name).sort());
   assert.equal(rules['kovo/no-spread-attributes'], 'error');
   assert.equal(rules['kovo/no-effect-without-deps'], 'warn');
+  assert.equal(rules['kovo/no-async-effect-cleanup'], 'error');
   const results = linter.verify('const Page = () => <div class="row" {...props} />;', {
     parserOptions: { ecmaVersion: 2022, ecmaFeatures: { jsx: true } },
     rules,

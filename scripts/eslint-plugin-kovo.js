@@ -1,7 +1,7 @@
 'use strict';
 
 const UNSUPPORTED_HOOKS = new Set([
-  'useContext', 'useReducer', 'useImperativeHandle', 'useId', 'useTransition',
+  'useContext', 'useImperativeHandle', 'useId', 'useTransition',
   'useDeferredValue', 'useSyncExternalStore', 'useInsertionEffect', 'useOptimistic',
   'useActionState', 'useFormStatus',
 ]);
@@ -210,6 +210,29 @@ const rules = {
       }
     },
   })),
+
+  'no-async-effect-cleanup': rule('problem', 'Disallow returning a cleanup function from an async effect.', (context) => {
+    function checkCleanup(node, callback, result) {
+      const call = callback?.parent;
+      const name = callName(call);
+      if (callback?.async && call?.arguments?.[0] === callback &&
+          (name === 'useEffect' || name === 'useLayoutEffect') &&
+          (result?.type === 'ArrowFunctionExpression' || result?.type === 'FunctionExpression')) {
+        context.report({ node, message: 'An async effect returns a Promise and cannot return a cleanup function.' });
+      }
+    }
+
+    return {
+      ReturnStatement(node) {
+        let callback = node.parent;
+        while (callback && !FUNCTIONS.includes(callback.type)) callback = callback.parent;
+        checkCleanup(node, callback, node.argument);
+      },
+      ArrowFunctionExpression(node) {
+        checkCleanup(node.body, node, node.body);
+      },
+    };
+  }),
 
   'no-children-on-custom-component': rule('suggestion', 'Disallow children on custom Vela components.', (context) => ({
     JSXElement(node) {

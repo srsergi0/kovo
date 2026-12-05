@@ -107,6 +107,7 @@ const pkg = {
   private: true,
   scripts: {
     dev: 'kovo dev',
+    'dev:sim': 'kovo dev --sim',
     'dev:emulator': 'kovo dev:emulator',
     build: 'kovo build --clean',
     'aiot:build': 'kovo aiot-build',
@@ -116,7 +117,7 @@ const pkg = {
   },
   devDependencies: {
     '@aiot-toolkit/velasim': '^0.1.26',
-    'kovo-ux': '^0.3.0',
+    'kovo-ux': '^0.4.0',
     'aiot-toolkit': '^2.0.5',
     typescript: '^5.4.0',
   },

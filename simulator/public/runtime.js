@@ -6,6 +6,9 @@
 
 import { reactive, effect, computed, scope, untracked, queueJob } from './reactivity.js';
 import { createSystemModules } from './system.js';
+import { createComponentRegistry } from './components.js';
+import { WIDGET_TAGS, createWidget } from './widgets.js';
+import { resolveSrc, styleToCss, createElementAnimate } from './styles.js';
 
 const log = (...a) => window.simLog && window.simLog('log', ...a);
 const warn = (...a) => window.simLog && window.simLog('warn', ...a);
@@ -129,6 +132,7 @@ function createVM(def, { params = {}, app, page, emitTo } = {}) {
 
 function elementApi(el) {
   return {
+    ...(el.__widgetApi || {}),
     focus: (o) => el.focus && el.focus(),
     scrollTo: (o = {}) => el.scrollTo({ left: o.left, top: o.top, behavior: o.behavior === 'smooth' ? 'smooth' : 'auto' }),
     scrollBy: (o = {}) => el.scrollBy({ left: o.left, top: o.top }),
@@ -139,7 +143,7 @@ function elementApi(el) {
       if (o.success) o.success(res);
       return res;
     },
-    animate: () => ({ play() {}, finish() {}, cancel() {}, pause() {} }),
+    animate: createElementAnimate(el),
     __el: el,
   };
 }
@@ -154,17 +158,16 @@ const TAGS = {
   slider: 'input', switch: 'input', picker: 'select', marquee: 'div', label: 'span',
 };
 
-function resolveSrc(src) {
-  if (typeof src !== 'string') return src;
-  if (/^(https?:|data:|blob:)/.test(src)) return src;
-  return `/app/${src.replace(/^\/+/, '')}`;
-}
+const UNITLESS_STYLE = new Set([
+  'opacity', 'zIndex', 'flex', 'flexGrow', 'flexShrink', 'fontWeight', 'lineHeight',
+  'order', 'scale', 'zoom', 'animationIterationCount', 'aspectRatio',
+]);
 
 function applyStyle(el, value) {
   if (typeof value === 'string') value = window.$translateStyle$ ? window.$translateStyle$(value) : {};
   for (const [k, v] of Object.entries(value || {})) {
     if (k === 'backgroundImage' && typeof v === 'string') el.style.backgroundImage = `url(${resolveSrc(v.replace(/^url\(|\)$/g, ''))})`;
-    else el.style[k] = typeof v === 'number' ? `${v}px` : v;
+    else el.style[k] = typeof v === 'number' && !UNITLESS_STYLE.has(k) && !k.startsWith('--') ? `${v}px` : v;
   }
 }
 
@@ -177,28 +180,39 @@ const EVENT_MAP = { click: 'click', touchstart: 'pointerdown', touchmove: 'point
 function bindEvent(el, name, fn, tag) {
   if (name === 'longpress') {
     let t;
-    el.addEventListener('pointerdown', () => (t = setTimeout(() => fn({ type: 'longpress', target: el }), 500)));
-    ['pointerup', 'pointerleave', 'pointercancel'].forEach((n) => el.addEventListener(n, () => clearTimeout(t)));
-    return;
+    const onDown = () => (t = setTimeout(() => fn({ type: 'longpress', target: el }), 500));
+    const cancel = () => clearTimeout(t);
+    el.addEventListener('pointerdown', onDown);
+    ['pointerup', 'pointerleave', 'pointercancel'].forEach((n) => el.addEventListener(n, cancel));
+    return () => {
+      clearTimeout(t);
+      el.removeEventListener('pointerdown', onDown);
+      ['pointerup', 'pointerleave', 'pointercancel'].forEach((n) => el.removeEventListener(n, cancel));
+    };
   }
   if (name === 'swipe') {
     let x0, y0;
-    el.addEventListener('pointerdown', (e) => ((x0 = e.clientX), (y0 = e.clientY)));
-    el.addEventListener('pointerup', (e) => {
+    const onDown = (e) => ((x0 = e.clientX), (y0 = e.clientY));
+    const onUp = (e) => {
       const dx = e.clientX - x0;
       const dy = e.clientY - y0;
       if (Math.max(Math.abs(dx), Math.abs(dy)) < 30) return;
       const direction = Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? 'right' : 'left') : (dy > 0 ? 'down' : 'up');
       fn({ type: 'swipe', direction, target: el });
-    });
-    return;
+    };
+    el.addEventListener('pointerdown', onDown);
+    el.addEventListener('pointerup', onUp);
+    return () => {
+      el.removeEventListener('pointerdown', onDown);
+      el.removeEventListener('pointerup', onUp);
+    };
   }
   if (name === 'appear' || name === 'disappear') {
     queueMicrotask(() => name === 'appear' && fn({ type: name, target: el }));
-    return;
+    return undefined;
   }
   const domName = EVENT_MAP[name] || name;
-  el.addEventListener(domName, (e) => {
+  const listener = (e) => {
     const evt = { type: name, target: { id: el.id, attr: el.dataset }, timestamp: Date.now() };
     if (e.clientX !== undefined) {
       const r = el.getBoundingClientRect();
@@ -217,7 +231,26 @@ function bindEvent(el, name, fn, tag) {
       evt.scrollY = el.scrollTop;
     }
     fn(evt);
-  });
+  };
+  el.addEventListener(domName, listener);
+  return () => el.removeEventListener(domName, listener);
+}
+
+function disposeSubtree(node) {
+  if (!node || node.nodeType !== 1) return;
+  if (typeof node.__kovoDestroy === 'function') {
+    node.__kovoDestroy();
+    return;
+  }
+  if (typeof node.__widgetCleanup === 'function') node.__widgetCleanup();
+  if (typeof node.querySelectorAll === 'function') {
+    for (const comp of node.querySelectorAll('[data-kovo-comp]')) {
+      if (typeof comp.__kovoDestroy === 'function') comp.__kovoDestroy();
+    }
+    for (const el of node.querySelectorAll('[data-tag]')) {
+      if (typeof el.__widgetCleanup === 'function') el.__widgetCleanup();
+    }
+  }
 }
 
 /** A DOM region delimited by two comments, re-rendered by structural directives. */
@@ -235,7 +268,8 @@ function region(name) {
       let n = start.nextSibling;
       while (n && n !== end) {
         const next = n.nextSibling;
-        parent.removeChild(n);
+        disposeSubtree(n);
+        if (n.parentNode === parent) parent.removeChild(n);
         n = next;
       }
       const nodes = [];
@@ -248,7 +282,7 @@ function region(name) {
   };
 }
 
-function createAiot() {
+function createAiot({ resolvePageCtx } = {}) {
   const value = (v) => (typeof v === 'function' ? v() : v);
   const bind = (v, apply) => {
     if (typeof v === 'function') effect(() => apply(v()));
@@ -257,6 +291,9 @@ function createAiot() {
 
   const aiot = {
     __ce__(tag, opts, children) {
+      if (WIDGET_TAGS.has(tag)) {
+        return createWidget(tag, opts, children, { bind, applyStyle, bindEvent, resolveSrc, warn });
+      }
       const o = (opts && opts.__opts__) || {};
       const htmlTag = TAGS[tag] || 'div';
       const el = document.createElement(htmlTag);
@@ -276,8 +313,7 @@ function createAiot() {
             });
             break;
           case 'value':
-            if (tag === 'input' || tag === 'slider') bind(v, (x) => (el.value = x == null ? '' : x));
-            else if (tag === 'progress') bind(v, (x) => el.style.setProperty('--p', `${Number(x) || 0}%`));
+            if (tag === 'input') bind(v, (x) => (el.value = x == null ? '' : x));
             else bind(v, (x) => setText(el, x));
             break;
           case 'events':
@@ -307,9 +343,6 @@ function createAiot() {
           case 'disabled':
             bind(v, (d) => (el.disabled = d === true || d === 'true'));
             break;
-          case 'percent':
-            bind(v, (x) => el.style.setProperty('--p', `${Number(x) || 0}%`));
-            break;
           case 'static':
             break;
           default:
@@ -321,8 +354,6 @@ function createAiot() {
         }
       }
       if (tag === 'switch') el.type = 'checkbox';
-      if (tag === 'slider') el.type = 'range';
-      if (tag === 'progress') el.append(Object.assign(document.createElement('i'), { className: 'vela-progress-fill' }));
       for (const c of children || []) if (c) el.append(c);
       return el;
     },
@@ -364,52 +395,24 @@ function createAiot() {
       effect(() => r.render(() => renderFn(undefined, aiot)));
       return r.frag;
     },
-    __cc__(tag, opts) {
-      return placeholder(tag);
+    __cc__(tag, opts, children) {
+      const ctx = resolvePageCtx && resolvePageCtx(opts && opts.__vm__);
+      if (ctx && ctx.registry) {
+        return ctx.registry.mount(tag, opts, children, {
+          aiot,
+          app: ctx.app,
+          page: ctx.pageMeta,
+          styleContainer: ctx.styleContainer,
+        });
+      }
+      const el = document.createElement('div');
+      el.className = 'vela-unsupported';
+      el.textContent = `<${tag}>`;
+      warn(`component <${tag}> is not simulated yet`);
+      return el;
     },
   };
   return aiot;
-}
-
-function placeholder(tag) {
-  const el = document.createElement('div');
-  el.className = 'vela-unsupported';
-  el.textContent = `<${tag}>`;
-  warn(`component <${tag}> is not simulated yet`);
-  return el;
-}
-
-// ---------------------------------------------------------------------------
-// Styles: $app_style$ = [[selectors, declarations], ...]
-//   selector part: [0, name] class · [1, name] id · [2, name] tag
-// ---------------------------------------------------------------------------
-
-const kebab = (s) => s.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
-
-function styleToCss(rules, scopeSel) {
-  const out = [];
-  for (const rule of rules || []) {
-    if (!Array.isArray(rule) || rule.length < 2) continue;
-    const [raw, decls] = rule;
-    if (!Array.isArray(raw) || typeof decls !== 'object') continue;
-    // One selector is a list of [type, name] parts; a comma list is a list of those.
-    const isPart = (x) => Array.isArray(x) && typeof x[0] === 'number';
-    const selectors = isPart(raw[0]) ? [raw] : raw;
-    const sel = selectors.map((parts) => parts.filter(isPart).map(([type, name]) => {
-      if (type === 0) return `.${CSS.escape(name)}`;
-      if (type === 1) return `#${CSS.escape(name)}`;
-      if (type === 2) return `[data-tag="${name}"]`;
-      return null;
-    }).filter(Boolean).join('')).filter(Boolean).map((s) => `${scopeSel} ${s}`).join(', ');
-    if (!sel) continue;
-    const body = Object.entries(decls).map(([k, v]) => {
-      if (k === 'backgroundImage' && typeof v === 'string') v = `url(${resolveSrc(v.replace(/^url\(['"]?|['"]?\)$/g, ''))})`;
-      if (k === 'lines') return `-webkit-line-clamp: ${v}; display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden`;
-      return `${kebab(k)}: ${v}`;
-    }).join('; ');
-    out.push(`${sel} { ${body} }`);
-  }
-  return out.join('\n');
 }
 
 // ---------------------------------------------------------------------------
@@ -450,6 +453,34 @@ export async function startApp({ screen, styleEl, device }) {
     getPages: () => stack.map((p) => ({ name: p.route, path: `/${p.route}` })),
   };
 
+  const pageCtxByMeta = new WeakMap();
+  const styleContainer = typeof document !== 'undefined' ? document.head : null;
+
+  sim.triggerBack = () => {
+    const current = stack[stack.length - 1];
+    if (current && typeof current.vm.onBackPress === 'function') {
+      const handled = current.vm.onBackPress();
+      if (handled === true) {
+        log('onBackPress intercepted back');
+        return true;
+      }
+    }
+    sim.router.back();
+    return false;
+  };
+
+  sim.dispatchCrown = (delta) => {
+    const current = stack[stack.length - 1];
+    if (!current) return false;
+    if (typeof current.vm.onCrown === 'function') {
+      const res = current.vm.onCrown({ delta, direction: delta > 0 ? 'down' : 'up' });
+      if (res === true) return true;
+    }
+    const evt = new CustomEvent('crown', { bubbles: true, cancelable: true, detail: { delta } });
+    current.root.dispatchEvent(evt);
+    return evt.defaultPrevented;
+  };
+
   const modules = createSystemModules(sim);
   globalObj.$app_require$ = (name) => {
     const key = String(name).replace(/^@app-module\//, '').replace(/^@/, '');
@@ -458,7 +489,13 @@ export async function startApp({ screen, styleEl, device }) {
   };
   window.$app_require$ = globalObj.$app_require$;
   // Compiled templates reference `aiot` as a free global; elements carry their own __vm__.
-  window.aiot = createAiot();
+  window.aiot = createAiot({
+    resolvePageCtx(vm) {
+      if (vm && vm.$page && pageCtxByMeta.has(vm.$page)) return pageCtxByMeta.get(vm.$page);
+      const top = stack[stack.length - 1];
+      return top ? top.pageCtx : null;
+    },
+  });
 
   // App
   let appDef = {};
@@ -493,8 +530,14 @@ export async function startApp({ screen, styleEl, device }) {
       if (mode === 'replace') destroyPage(stack.pop());
       else hidePage(current);
     }
-    const page = { route, params, def, root: null, vm: null, stop: null };
-    const vm = createVM(def, { params, app, page: { name: route, path: `/${route}`, component } });
+    const registry = createComponentRegistry({ createVM, styleToCss, scope, effect, queueJob, warn });
+    registry.registerFromBundle(exportsObj);
+    const pageMeta = { name: route, path: `/${route}`, component };
+    const pageCtx = { registry, app, pageMeta, styleContainer };
+    pageCtxByMeta.set(pageMeta, pageCtx);
+
+    const page = { route, params, def, root: null, vm: null, stop: null, registry, pageCtx };
+    const vm = createVM(def, { params, app, page: pageMeta });
     page.vm = vm;
     styleEl.textContent = styleToCss(def.style, '#vela-screen');
     const root = document.createElement('div');
@@ -525,6 +568,8 @@ export async function startApp({ screen, styleEl, device }) {
     if (!p) return;
     if (typeof p.vm.onDestroy === 'function') p.vm.onDestroy();
     p.stop && p.stop();
+    p.registry && p.registry.destroyAll();
+    disposeSubtree(p.root);
     p.vm.__stop();
     p.root.remove();
   }

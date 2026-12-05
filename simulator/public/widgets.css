@@ -1,0 +1,148 @@
+:where(#vela-screen .vela-swiper) {
+  display: block;
+  overflow: hidden;
+  scroll-snap-type: none;
+  min-height: 50px;
+  touch-action: pan-y;
+}
+
+:where(#vela-screen .vela-swiper[data-vertical="true"]) {
+  height: 120px;
+  touch-action: pan-x;
+}
+
+:where(#vela-screen .vela-swiper-track) {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  transition: transform 250ms ease-out;
+}
+
+:where(#vela-screen .vela-swiper-track > *) { flex: 0 0 100%; min-width: 0; }
+:where(#vela-screen .vela-swiper[data-vertical="true"] .vela-swiper-track) { flex-direction: column; }
+:where(#vela-screen .vela-swiper[data-vertical="true"] .vela-swiper-track > *) { min-height: 0; }
+
+:where(#vela-screen .vela-swiper-indicators) {
+  position: absolute;
+  display: flex;
+  justify-content: center;
+  gap: 6px;
+  inset: auto 0 8px;
+  pointer-events: none;
+}
+
+:where(#vela-screen .vela-swiper-indicators[hidden]) { display: none; }
+:where(#vela-screen .vela-swiper[data-vertical="true"] .vela-swiper-indicators) {
+  flex-direction: column;
+  inset: 0 8px 0 auto;
+}
+
+:where(#vela-screen .vela-swiper-dot) {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #ffffff55;
+}
+
+:where(#vela-screen .vela-swiper-dot[data-active="true"]) { background: #fff; }
+
+:where(#vela-screen .vela-picker-controls) { display: flex; gap: 6px; width: 100%; }
+:where(#vela-screen .vela-picker-control) {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 32px;
+  padding: 4px 8px;
+  color: #f1f5f9;
+  color-scheme: dark;
+  background: #171c25;
+  border: 1px solid #383f4b;
+  border-radius: 8px;
+  font: inherit;
+}
+
+:where(#vela-screen .vela-slider) { min-width: 50px; }
+:where(#vela-screen .vela-slider-control) {
+  appearance: none;
+  width: 100%;
+  min-width: 0;
+  height: 24px;
+  margin: 0;
+  background: transparent;
+  cursor: pointer;
+  --slider-track: linear-gradient(to right,
+    var(--slider-fill-color, #0d84ff) 0 var(--slider-fill, 0%),
+    var(--slider-track-color, #383f4b) var(--slider-fill, 0%) 100%);
+}
+
+:where(#vela-screen .vela-slider-control)::-webkit-slider-runnable-track {
+  height: 6px;
+  background: var(--slider-track);
+  border-radius: 999px;
+}
+
+:where(#vela-screen .vela-slider-control)::-moz-range-track {
+  height: 6px;
+  background: var(--slider-track);
+  border-radius: 999px;
+}
+
+:where(#vela-screen .vela-slider-control)::-webkit-slider-thumb {
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  margin-top: -5px;
+  background: var(--slider-thumb-color, #f1f5f9);
+  border-radius: 50%;
+}
+
+:where(#vela-screen .vela-slider-control)::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+  background: var(--slider-thumb-color, #f1f5f9);
+  border: 0;
+  border-radius: 50%;
+}
+
+:where(#vela-screen .vela-picker-control:disabled, #vela-screen .vela-slider-control:disabled) { opacity: 0.5; }
+
+:where(#vela-screen .vela-progress) {
+  min-width: 40px;
+  height: 8px;
+  background: transparent;
+}
+
+:where(#vela-screen .vela-progress-track) {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--progress-track-color, #333);
+}
+
+:where(#vela-screen .vela-progress-fill) {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--progress-fill-color, #0d84ff);
+}
+
+:where(#vela-screen .vela-progress[data-type="arc"]) { width: 96px; height: 96px; }
+:where(#vela-screen .vela-progress[data-type="arc"] .vela-progress-track) { display: none; }
+:where(#vela-screen .vela-progress-arc) { width: 100%; height: 100%; }
+
+:where(#vela-screen .vela-marquee) { display: block; overflow: hidden; white-space: nowrap; }
+:where(#vela-screen .vela-marquee-content) {
+  display: block;
+  width: max-content;
+  min-width: 100%;
+  animation: vela-marquee-scroll var(--marquee-duration, 10s) linear var(--marquee-delay, 0ms) var(--marquee-iterations, infinite);
+}
+
+@keyframes vela-marquee-scroll {
+  from { transform: translateX(var(--marquee-offset, 0px)); }
+  to { transform: translateX(-100%); }
+}
+
+:where(#vela-screen .vela-qrcode) { width: max-content; max-width: 100%; aspect-ratio: 1; }
+:where(#vela-screen .vela-qrcode svg) { display: block; width: 120px; max-width: 100%; height: auto; flex-grow: 1; }
+:where(#vela-screen .vela-chart) { width: 100%; height: 120px; }
+:where(#vela-screen .vela-chart-canvas) { display: block; width: 100%; height: 100%; }

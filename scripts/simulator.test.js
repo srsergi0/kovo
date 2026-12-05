@@ -68,10 +68,59 @@ describe('simulator reactivity', () => {
   });
 });
 
+test('server API binds an ephemeral port and replays errors until reload', { timeout: 5000 }, async (t) => {
+  const { startSimulatorServer } = require('../simulator/server.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kovo-sim-api-'));
+  const sim = await startSimulatorServer({ root, port: 0 });
+  t.after(async () => {
+    await sim.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  assert.equal(sim.port, sim.server.address().port);
+  assert.ok(sim.port > 0);
+  assert.equal(sim.url, 'http://localhost:' + sim.port);
+  const base = 'http://127.0.0.1:' + sim.port;
+  assert.equal((await fetch(base + '/')).status, 200);
+  assert.equal((await fetch(base + '/app/manifest.json')).status, 404);
+
+  async function connect() {
+    const response = await fetch(base + '/__events', { signal: AbortSignal.timeout(4000) });
+    assert.equal(response.headers.get('content-type'), 'text/event-stream');
+    const lines = require('node:readline').createInterface({
+      input: require('node:stream').Readable.fromWeb(response.body),
+    });
+    const events = lines[Symbol.asyncIterator]();
+    assert.equal((await events.next()).value, ': connected');
+    return async () => {
+      for (let next = await events.next(); !next.done; next = await events.next()) {
+        if (next.value.startsWith('data: ')) return next.value.slice(6);
+      }
+    };
+  }
+
+  const first = await connect();
+  const error = { type: 'error', message: 'Compilation failed\nFix the source' };
+  sim.notify(error);
+  assert.deepEqual(JSON.parse(await first()), error);
+  const late = await connect();
+  assert.deepEqual(JSON.parse(await late()), error);
+  sim.notify('reload');
+  assert.equal(await first(), 'reload');
+  assert.equal(await late(), 'reload');
+
+  const afterReload = await connect();
+  sim.notify({ type: 'building' });
+  assert.deepEqual(JSON.parse(await afterReload()), { type: 'building' });
+  await sim.close();
+  assert.equal(sim.server.listening, false);
+  assert.equal(await afterReload(), undefined);
+});
+
 describe('simulator server', () => {
   let dir;
   let proc;
-  const port = 46000 + Math.floor(Math.random() * 1000);
+  let port;
   const get = (p) => new Promise((resolve, reject) => {
     http.get({ host: '127.0.0.1', port, path: p }, (res) => {
       let body = '';
@@ -86,15 +135,29 @@ describe('simulator server', () => {
     fs.writeFileSync(path.join(dir, 'build', 'manifest.json'), '{"package":"x"}');
     fs.writeFileSync(path.join(dir, 'build', 'pages', 'index', 'index.js'), 'export default function () {}');
     fs.writeFileSync(path.join(dir, 'secret.txt'), 'nope');
-    proc = spawn(process.execPath, [path.join(__dirname, '..', 'simulator', 'server.js'), '--port', String(port)], { cwd: dir });
-    await new Promise((resolve) => proc.stdout.on('data', (d) => /simulator/.test(String(d)) && resolve()));
+    proc = spawn(process.execPath, [path.join(__dirname, '..', 'simulator', 'server.js'), '--port', '0'], { cwd: dir });
+    await new Promise((resolve, reject) => {
+      let output = '';
+      proc.once('error', reject);
+      proc.once('exit', (code) => reject(new Error('Simulator exited during startup with code ' + code)));
+      proc.stdout.on('data', (chunk) => {
+        output += chunk;
+        const listening = output.match(/http:\/\/localhost:(\d+)\s/);
+        if (listening) {
+          port = Number(listening[1]);
+          resolve();
+        }
+      });
+    });
   });
   after(async () => {
     // Windows keeps the directory locked (cwd + fs.watch) until the server exits.
-    await new Promise((resolve) => {
-      proc.on('exit', resolve);
-      proc.kill();
-    });
+    if (proc?.pid && proc.exitCode === null && proc.signalCode === null) {
+      await new Promise((resolve) => {
+        proc.once('exit', resolve);
+        proc.kill();
+      });
+    }
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 

@@ -23,9 +23,87 @@ test('kovo prints the installed version and command help', () => {
     const { stdout } = run(cli, [flag]);
     assert.match(stdout, /Usage: kovo/);
     assert.match(stdout, /build \[--clean\]/);
+    assert.match(stdout, /dev \[--sim\]/);
     assert.match(stdout, /dev:emulator/);
     assert.match(stdout, /sim \[--dir/);
   }
+});
+
+test('dev --sim serializes rebuilds and recovers from compiler and toolkit errors', { timeout: 10000 }, async (t) => {
+  const { startDev } = require('./dev.js');
+  const { once } = require('node:events');
+  const { Readable } = require('node:stream');
+  const { createInterface } = require('node:readline');
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'kovo-dev-sim-'));
+  for (const template of ['_shared', 'basic']) {
+    fs.cpSync(path.join(scaffolder, 'templates', template), project, { recursive: true });
+  }
+  const source = path.join(project, 'src-tsx/pages/index/index.tsx');
+  const output = path.join(project, 'src/pages/index/index.ux');
+  const original = fs.readFileSync(source, 'utf8');
+  let calls = 0;
+  let active = 0;
+  let maxActive = 0;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const dev = await startDev({
+    root: project, sim: true, port: 0,
+    async runAiotBuild(root) {
+      assert.equal(root, project);
+      maxActive = Math.max(maxActive, ++active);
+      const call = ++calls;
+      try {
+        assert.ok(fs.existsSync(output));
+        if (call === 1 || call === 3) throw new Error('toolkit failure ' + call);
+        if (call === 2) await gate;
+      } finally {
+        active--;
+      }
+    },
+  });
+  t.after(async () => {
+    release();
+    await dev.close();
+    fs.rmSync(project, { recursive: true, force: true });
+  });
+
+  const response = await fetch('http://127.0.0.1:' + dev.simServer.port + '/__events', { signal: AbortSignal.timeout(8000) });
+  const input = Readable.fromWeb(response.body);
+  const lines = createInterface({ input });
+  const events = lines[Symbol.asyncIterator]();
+  async function nextEvent() {
+    for (let next = await events.next(); !next.done; next = await events.next()) {
+      if (next.value.startsWith('data: ')) return next.value.slice(6);
+    }
+    assert.fail('Simulator closed before the expected event');
+  }
+
+  assert.deepEqual(JSON.parse(await nextEvent()), { type: 'error', message: 'toolkit failure 1' });
+  assert.equal(calls, 1);
+  fs.writeFileSync(source, original + '\n// edit triggers a rebuild\n');
+  assert.deepEqual(JSON.parse(await nextEvent()), { type: 'building' });
+  dev.triggerRebuild();
+  dev.triggerRebuild();
+  release();
+  assert.equal(await nextEvent(), 'reload');
+  assert.deepEqual(JSON.parse(await nextEvent()), { type: 'building' });
+  assert.deepEqual(JSON.parse(await nextEvent()), { type: 'error', message: 'toolkit failure 3' });
+  assert.equal(calls, 3);
+  assert.equal(maxActive, 1);
+
+  fs.writeFileSync(source, 'export default function Broken( {');
+  assert.equal(JSON.parse(await nextEvent()).type, 'error');
+  assert.equal(calls, 3);
+
+  fs.writeFileSync(source, original);
+  assert.deepEqual(JSON.parse(await nextEvent()), { type: 'building' });
+  assert.equal(await nextEvent(), 'reload');
+  assert.equal(calls, 4);
+
+  const ended = once(input, 'end');
+  await dev.close();
+  await ended;
+  assert.equal(dev.simServer.server.listening, false);
 });
 
 test('kovo build --clean compiles a standalone scaffold', (t) => {

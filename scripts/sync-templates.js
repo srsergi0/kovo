@@ -1,8 +1,6 @@
 /**
- * Copies the canonical compiler, build scripts, typings and AI-agent guide
- * from the repo root into create-kovo-ux/templates/_shared so scaffolded
- * projects ship exactly what the tests cover. Run after changing any of
- * SHARED_FILES:
+ * Copies the canonical AI-agent guides into the shared scaffold template.
+ * Run after changing any of SHARED_FILES:
  *
  *   node scripts/sync-templates.js
  *
@@ -17,17 +15,9 @@ const SHARED = path.join(ROOT, 'create-kovo-ux', 'templates', '_shared');
 
 // [source in repo root, destination in templates/_shared]
 const SHARED_FILES = [
-  'babel.config.js',
-  'scripts/babel-plugin-vela-ux.js',
-  'scripts/build-jsx.js',
-  'scripts/copy-static.js',
-  'scripts/dev.js',
-  'scripts/dev-emulator.js',
-  'scripts/release.js',
-  'types/kovo.d.ts',
   ['docs/ai/app-guide.md', 'AGENTS.md'],
   ['docs/ai/CLAUDE.template.md', 'CLAUDE.md'],
-].map((entry) => (Array.isArray(entry) ? entry : [entry, entry]));
+];
 
 function main() {
   for (const [src, rel] of SHARED_FILES) {

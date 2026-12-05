@@ -12,9 +12,9 @@
 
 const fs = require('fs');
 const path = require('path');
-const { execSync } = require('child_process');
+const { execFileSync } = require('child_process');
 
-const ROOT = path.resolve(__dirname, '..');
+const ROOT = path.resolve(process.env.KOVO_PROJECT_ROOT || path.join(__dirname, '..'));
 const SIGN = path.join(ROOT, 'sign');
 
 if (!fs.existsSync(path.join(SIGN, 'private.pem')) || !fs.existsSync(path.join(SIGN, 'certificate.pem'))) {
@@ -25,10 +25,9 @@ if (!fs.existsSync(path.join(SIGN, 'private.pem')) || !fs.existsSync(path.join(S
   process.exit(1);
 }
 
-execSync('node scripts/copy-static.js', { cwd: ROOT, stdio: 'inherit' });
-execSync('node scripts/build-jsx.js', { cwd: ROOT, stdio: 'inherit' });
-const aiot = require.resolve('aiot-toolkit/lib/bin.js', { paths: [ROOT] });
-execSync(
-  `"${process.execPath}" "${aiot}" release --complete-feature --enable-image-png8 --drop-console log,info,debug`,
-  { cwd: ROOT, stdio: 'inherit' },
-);
+require('./copy-static.js').main();
+require('./build-jsx.js').main();
+const aiot = require.resolve('aiot-toolkit/lib/bin.js', { paths: [ROOT, __dirname] });
+execFileSync(process.execPath, [
+  aiot, 'release', '--complete-feature', '--enable-image-png8', '--drop-console', 'log,info,debug',
+], { cwd: ROOT, stdio: 'inherit' });

@@ -6,9 +6,9 @@
 
 const fs = require('fs');
 const path = require('path');
-const { execSync } = require('child_process');
+const { execFileSync } = require('child_process');
 
-const ROOT = path.resolve(__dirname, '..');
+const ROOT = path.resolve(process.env.KOVO_PROJECT_ROOT || path.join(__dirname, '..'));
 
 function ensureVelaEmulatorReady(VelaAvdUtils) {
   const vvdManager = VelaAvdUtils.vvdManager;
@@ -82,12 +82,13 @@ function ensureVelaEmulatorReady(VelaAvdUtils) {
 
 async function main() {
   console.log('\x1b[36m%s\x1b[0m', '🚀 Step 1: Initializing TSX build & auto-routes...');
-  execSync('bun run build', { cwd: ROOT, stdio: 'inherit' });
+  require('./copy-static.js').main();
+  require('./build-jsx.js').main();
 
   // Require AIoT toolkit VelaAvdUtils
   let VelaAvdUtils;
   try {
-    VelaAvdUtils = require(require.resolve('aiot-toolkit/lib/utils/VelaAvdUtils', { paths: [ROOT] })).default;
+    VelaAvdUtils = require(require.resolve('aiot-toolkit/lib/utils/VelaAvdUtils', { paths: [ROOT, __dirname] })).default;
   } catch (err) {
     console.error('\x1b[31m%s\x1b[0m', `❌ Could not load AIoT Toolkit emulator modules (is aiot-toolkit installed?): ${err.message}`);
     process.exit(1);
@@ -106,8 +107,8 @@ async function main() {
 
   try {
     // Run aiot build to get initial RPK
-    const aiotBin = require.resolve('aiot-toolkit/lib/bin.js', { paths: [ROOT] });
-    execSync(`"${process.execPath}" "${aiotBin}" build --complete-feature`, {
+    const aiotBin = require.resolve('aiot-toolkit/lib/bin.js', { paths: [ROOT, __dirname] });
+    execFileSync(process.execPath, [aiotBin, 'build', '--complete-feature'], {
       cwd: ROOT,
       stdio: 'inherit',
     });
@@ -149,7 +150,7 @@ async function main() {
       console.log('\x1b[32m%s\x1b[0m', '✨ App launched on Xiaomi Vela Smartwatch emulator!');
     }
 
-    console.log('\x1b[36m%s\x1b[0m', '⚡ Step 2: Starting live TSX incremental file watcher (bun run dev)...');
+    console.log('\x1b[36m%s\x1b[0m', '⚡ Step 2: Starting live TSX incremental file watcher...');
     require('./dev.js');
 
   } catch (err) {

@@ -79,6 +79,7 @@ const KOVO_MODULES = new Set(['kovo-ux', 'kovo', 'vela-jsx', 'react']);
 
 const KNOWN_HOOKS = new Set([
   'useState', 'useRef', 'useEffect', 'useLayoutEffect', 'useMemo', 'useCallback',
+  'useReducer', 'useAppStore', 'useScreenShape',
 ]);
 
 // Identifiers a template binding may use without them living on the ViewModel.
@@ -92,6 +93,22 @@ const KOVO_ARGS_HELPER =
   '  var d = evt && evt.detail;\n' +
   '  return d && d.kovoArgs ? d.kovoArgs : [d];\n' +
   '}';
+
+const KOVO_STORE_HELPERS = `function kovoStoreEnsure(vm) {
+  var app = vm.$app || (vm.$app = {});
+  var def = app.$def || (app.$def = {});
+  if (!def.kovoStore) def.kovoStore = Object.create(null);
+  if (!def.kovoStoreSubs) def.kovoStoreSubs = Object.create(null);
+  return def;
+}
+
+function kovoStoreSet(vm, key, value) {
+  var def = kovoStoreEnsure(vm);
+  if (typeof value === 'function') value = value(def.kovoStore[key]);
+  def.kovoStore[key] = value;
+  var subs = def.kovoStoreSubs[key];
+  if (subs) subs.slice().forEach(function (sub) { sub(value); });
+}`;
 
 // -----------------------------------------------------------------------------
 // Compilation context
@@ -110,11 +127,14 @@ function createContext(filename, options) {
     usedComponents: new Set(),
     inlineCache: new Map(),
     moduleCache: new Map(),
+    importedSources: new Map(),
     inlinedHookImports: new Set(),
     importedDeps: new Set(),
     extraBindings: new Map(),
     extraImports: [],
     extraHelpers: [],
+    generatedNames: new Set(),
+    reducerDependencies: new Set(),
     inlineStyles: [],
     inlinedComponents: new Set(),
     moduleBindings: new Map(),
@@ -127,6 +147,18 @@ function createContext(filename, options) {
     // Stack of active `.map()` loops: { item, index, names: Set }.
     loops: [],
   };
+}
+
+function compileError(message, node, ctx) {
+  const loc = node?.loc?.start;
+  const filename = node?.loc?.filename || ctx?.filename;
+  const source = filename === ctx?.filename ? ctx?.source : ctx?.importedSources.get(filename);
+  const line = loc && source?.split(/\r?\n/)[loc.line - 1];
+  const err = new Error(line === undefined ? message :
+    `[vela-ux] ${filename}:${loc.line}:${loc.column + 1}: ${message}\n  ${line}\n  ${'~'.repeat(loc.column)}^`);
+  if (loc) err.loc = loc;
+  if (filename) err.filename = filename;
+  return err;
 }
 
 function loopVarNames(ctx) {
@@ -494,14 +526,22 @@ function checkGlyphs(ast, ctx) {
 // CSS lint (Vela supports a small CSS subset)
 // -----------------------------------------------------------------------------
 
+// Quoted values and escaped characters do not delimit CSS rules.
+const CSS_TOKENS = /\/\*[\s\S]*?\*\/|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|\\[\s\S]/g;
+
+function cssStructure(css) {
+  return css.replace(CSS_TOKENS, (token) => ' '.repeat(token.length));
+}
+
 function lintCss(css, ctx) {
-  const src = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  const structure = cssStructure(css);
   const stack = [];
-  let buf = '';
-  for (const ch of src) {
+  let start = 0;
+  for (let i = 0; i < structure.length; i++) {
+    const ch = structure[i];
     if (ch === '{') {
-      const selector = buf.trim();
-      buf = '';
+      const selector = css.slice(start, i).replace(/\/\*[\s\S]*?\*\//g, '').trim();
+      start = i + 1;
       const parent = stack[stack.length - 1];
       if (selector.startsWith('@')) {
         stack.push(/^@(-\w+-)?keyframes/.test(selector) ? 'keyframes' : 'at');
@@ -512,11 +552,12 @@ function lintCss(css, ctx) {
         stack.push('rule');
       }
     } else if (ch === '}') {
-      if (stack[stack.length - 1] === 'rule') checkDeclarations(buf, ctx);
-      stack.pop();
-      buf = '';
-    } else {
-      buf += ch;
+      if (stack.pop() === 'rule') {
+        checkDeclarations(css.slice(start, i).replace(/\/\*[\s\S]*?\*\//g, ''), ctx);
+      }
+      start = i + 1;
+    } else if (ch === ';' && !stack.length) {
+      start = i + 1;
     }
   }
 }
@@ -527,11 +568,18 @@ function lintCss(css, ctx) {
  * Tag and #id selectors are kept.
  */
 function pruneUnusedCss(css, used) {
-  const src = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  const src = css.replace(CSS_TOKENS, (token) => token.startsWith('/*') ? '' : token);
+  const structure = cssStructure(src);
   let out = '';
   let i = 0;
   while (i < src.length) {
-    const open = src.indexOf('{', i);
+    const open = structure.indexOf('{', i);
+    const separator = structure.indexOf(';', i);
+    if (separator !== -1 && (open === -1 || separator < open)) {
+      out += src.slice(i, separator + 1);
+      i = separator + 1;
+      continue;
+    }
     if (open === -1) {
       out += src.slice(i);
       break;
@@ -539,8 +587,8 @@ function pruneUnusedCss(css, used) {
     let depth = 1;
     let j = open + 1;
     while (j < src.length && depth) {
-      if (src[j] === '{') depth++;
-      else if (src[j] === '}') depth--;
+      if (structure[j] === '{') depth++;
+      else if (structure[j] === '}') depth--;
       j++;
     }
     const prelude = src.slice(i, open);
@@ -678,7 +726,7 @@ function serializeStyleObject(objExpr, ctx) {
   const parts = [];
   for (const prop of objExpr.properties) {
     if (t.isSpreadElement(prop)) {
-      throw new Error('Spread `{...obj}` in style is not supported.');
+      throw compileError('Spread `{...obj}` in style is not supported.', prop, ctx);
     }
     if (!t.isObjectProperty(prop)) continue;
     const key = propKeyName(prop.key);
@@ -698,7 +746,7 @@ function serializeStyleObject(objExpr, ctx) {
     ) {
       value = `{{${exprToVelaBinding(valueNode, ctx)}}}`;
     } else {
-      throw new Error(`Unsupported style value: ${exprSource(valueNode)}`);
+      throw compileError(`Unsupported style value: ${exprSource(valueNode)}`, valueNode, ctx);
     }
     parts.push(`${camelToKebab(key)}: ${value}`);
   }
@@ -724,7 +772,7 @@ function directHandlerCall(fn, ctx) {
     methodName = body.callee.property.name;
   } else if (t.isIdentifier(body.callee)) {
     const n = body.callee.name;
-    if (comp && !comp.methods.has(n)) return null;
+    if (comp && (!comp.methods.has(n) || comp.reducerDispatches.has(n))) return null;
     methodName = n;
   }
   if (!methodName) return null;
@@ -751,7 +799,7 @@ function directHandlerCall(fn, ctx) {
 }
 
 /** Turn an inline handler into a generated method, passing loop vars along. */
-function hoistHandler(params, body, ctx) {
+function hoistHandler(params, body, ctx, isAsync = false) {
   const comp = ctx.component;
   const name = `kovoHandler${comp.handlerCount++}`;
   const block = t.isBlockStatement(body) ? body : t.blockStatement([t.expressionStatement(body)]);
@@ -761,24 +809,26 @@ function hoistHandler(params, body, ctx) {
     null,
     [...loopParams.map((v) => t.identifier(v)), ...params.map((p) => t.cloneNode(p, true))],
     t.cloneNode(block, true),
+    false,
+    isAsync,
   );
   comp.methods.set(name, fn);
   comp.memberNames.add(name);
   return loopParams.length ? `${name}(${loopParams.join(', ')})` : name;
 }
 
-function serializeEventHandler(name, value, ctx) {
+function serializeEventHandler(name, value, ctx, attr = value) {
   // Known names map explicitly; any other onFooBar becomes the lowercase Vela event @foobar
   // (e.g. onScrollBottom -> @scrollbottom on <list>, onSwipeEnd -> @swipeend on <swiper>).
   const velaAttr = `@${EVENT_MAP[name] || name.slice(2).toLowerCase()}`;
   if (!value) {
-    throw new Error(`Event handler ${name} must have a value.`);
+    throw compileError(`Event handler ${name} must have a value.`, attr, ctx);
   }
   if (t.isStringLiteral(value)) {
     return `${velaAttr}="${escapeXml(value.value)}"`;
   }
   if (!t.isJSXExpressionContainer(value)) {
-    throw new Error(`Event handler ${name} has invalid value.`);
+    throw compileError(`Event handler ${name} has invalid value.`, value, ctx);
   }
   const expr = unwrapParens(value.expression);
   const comp = ctx.component;
@@ -797,9 +847,9 @@ function serializeEventHandler(name, value, ctx) {
     return `${velaAttr}="${expr.name}"`;
   }
   if (isFunctionNode(expr)) {
-    const direct = directHandlerCall(expr, ctx);
+    const direct = !expr.async && directHandlerCall(expr, ctx);
     if (direct) return `${velaAttr}="${direct}"`;
-    if (comp) return `${velaAttr}="${hoistHandler(expr.params, expr.body, ctx)}"`;
+    if (comp) return `${velaAttr}="${hoistHandler(expr.params, expr.body, ctx, expr.async)}"`;
   }
   ctx.warn(
     `Event handler ${name} has complex expression. Vela's @event uses a method name. Falling back to: ${exprToVelaBinding(expr, ctx)}`,
@@ -809,7 +859,7 @@ function serializeEventHandler(name, value, ctx) {
 
 function serializeAttribute(attr, ctx, element) {
   if (t.isJSXSpreadAttribute(attr)) {
-    throw new Error('Spread `{...obj}` is not supported in Kovo.');
+    throw compileError('Spread `{...obj}` is not supported in Kovo.', attr, ctx);
   }
   if (!t.isJSXAttribute(attr)) return null;
   const name = t.isJSXNamespacedName(attr.name)
@@ -817,7 +867,7 @@ function serializeAttribute(attr, ctx, element) {
     : attr.name.name;
   const value = attr.value;
 
-  if (EVENT_MAP[name] || /^on[A-Z][a-zA-Z]*$/.test(name)) return serializeEventHandler(name, value, ctx);
+  if (EVENT_MAP[name] || /^on[A-Z][a-zA-Z]*$/.test(name)) return serializeEventHandler(name, value, ctx, attr);
 
   // `key` is consumed by the enclosing .map() (as `tid`).
   if (name === 'key') return null;
@@ -1092,7 +1142,7 @@ function serializeJSXChild(child, ctx, parentTag) {
   }
   if (t.isJSXElement(child)) return serializeJSXElement(child, ctx);
   if (t.isJSXFragment(child)) return serializeFragmentAsBlock(child, ctx);
-  if (t.isJSXSpreadChild(child)) throw new Error('Spread children `{...items}` are not supported.');
+  if (t.isJSXSpreadChild(child)) throw compileError('Spread children `{...items}` are not supported.', child, ctx);
   return serializeJSXExpression(child, ctx, parentTag);
 }
 
@@ -1160,7 +1210,7 @@ function serializeJSXExpression(expr, ctx, parentTag) {
     return `<text>${binding}</text>`;
   }
 
-  throw new Error(`Unsupported JSX expression: ${exprSource(expr)}`);
+  throw compileError(`Unsupported JSX expression: ${exprSource(expr)}`, expr, ctx);
 }
 
 function serializeConditional(logical, ctx) {
@@ -1187,8 +1237,9 @@ function serializeConditional(logical, ctx) {
     const loop = serializeMap(right.callee, right.arguments, ctx);
     return `<block if="{{${cond}}}">\n${indent(loop, 2)}\n</block>`;
   }
-  throw new Error(
+  throw compileError(
     `Right side of \`&&\` must be a single JSX element. Got: ${exprSource(right)}`,
+    right, ctx,
   );
 }
 
@@ -1199,7 +1250,7 @@ function serializeTernaryElement(element, ctx, opts) {
   return serializeJSXElement(element, ctx, opts);
 }
 
-function flattenTernary(ternary) {
+function flattenTernary(ternary, ctx) {
   const pairs = [];
   let current = ternary;
   while (t.isConditionalExpression(current)) {
@@ -1212,7 +1263,7 @@ function flattenTernary(ternary) {
     } else if (t.isNullLiteral(elem) || t.isIdentifier(elem, { name: 'undefined' })) {
       pairs.push({ cond: current.test, element: null });
     } else {
-      throw new Error(`Ternary branch must be a JSX element. Got: ${exprSource(elem)}`);
+      throw compileError(`Ternary branch must be a JSX element. Got: ${exprSource(elem)}`, elem, ctx);
     }
     current = unwrapParens(current.alternate);
   }
@@ -1221,15 +1272,15 @@ function flattenTernary(ternary) {
   } else if (t.isNullLiteral(current) || t.isIdentifier(current, { name: 'undefined' })) {
     pairs.push({ cond: null, element: null });
   } else {
-    throw new Error('Last branch of ternary chain must be a JSX element.');
+    throw compileError('Last branch of ternary chain must be a JSX element.', current, ctx);
   }
   return pairs;
 }
 
 function serializeTernaryWithPrefix(prefix, ternary, ctx) {
-  const pairs = flattenTernary(ternary);
+  const pairs = flattenTernary(ternary, ctx);
   if (pairs.length < 2) {
-    throw new Error('Ternary must have at least 2 branches.');
+    throw compileError('Ternary must have at least 2 branches.', ternary, ctx);
   }
   const results = [];
   const previous = [];
@@ -1247,9 +1298,9 @@ function serializeTernaryWithPrefix(prefix, ternary, ctx) {
 }
 
 function serializeTernary(ternary, ctx) {
-  const pairs = flattenTernary(ternary);
+  const pairs = flattenTernary(ternary, ctx);
   if (pairs.length < 2) {
-    throw new Error('Ternary must have at least 2 branches.');
+    throw compileError('Ternary must have at least 2 branches.', ternary, ctx);
   }
   const results = [];
   let chainStarted = false;
@@ -1285,9 +1336,9 @@ function serializeTernary(ternary, ctx) {
   return results.join('\n');
 }
 
-function checkLoopVarName(name) {
+function checkLoopVarName(name, node, ctx) {
   if (/^[$_]/.test(name)) {
-    throw new Error(`map() parameter "${name}" cannot start with $ or _ (Vela reserves those names in for loops).`);
+    throw compileError(`map() parameter "${name}" cannot start with $ or _ (Vela reserves those names in for loops).`, node, ctx);
   }
 }
 
@@ -1319,14 +1370,14 @@ function keyToTid(keyAttr, loop, ctx) {
 
 function serializeMap(memberExpr, args, ctx) {
   if (args.length === 0) {
-    throw new Error('map() requires a callback.');
+    throw compileError('map() requires a callback.', memberExpr, ctx);
   }
   const cb = args[0];
   if (!isFunctionNode(cb)) {
-    throw new Error('map() callback must be a function (arrow or expression).');
+    throw compileError('map() callback must be a function (arrow or expression).', cb, ctx);
   }
   if (cb.params.length === 0) {
-    throw new Error('map() callback must have at least one parameter (item).');
+    throw compileError('map() callback must have at least one parameter (item).', cb, ctx);
   }
 
   const depth = ctx.loops.length;
@@ -1339,18 +1390,18 @@ function serializeMap(memberExpr, args, ctx) {
     itemName = depth ? `kovoItem${depth}` : 'kovoItem';
     for (const prop of itemParam.properties) {
       if (!t.isObjectProperty(prop) || !t.isIdentifier(prop.value)) {
-        throw new Error('map() callback parameter destructuring only supports `({ a, b }) =>`.');
+        throw compileError('map() callback parameter destructuring only supports `({ a, b }) =>`.', prop, ctx);
       }
       destructured.set(prop.value.name, t.memberExpression(t.identifier(itemName), t.identifier(propKeyName(prop.key))));
     }
   } else {
-    throw new Error('map() callback parameter must be a simple identifier.');
+    throw compileError('map() callback parameter must be a simple identifier.', itemParam, ctx);
   }
-  checkLoopVarName(itemName);
+  checkLoopVarName(itemName, itemParam, ctx);
   let indexName = null;
   if (cb.params.length >= 2 && t.isIdentifier(cb.params[1])) {
     indexName = cb.params[1].name;
-    checkLoopVarName(indexName);
+    checkLoopVarName(indexName, cb.params[1], ctx);
   }
 
   let body = cb.body;
@@ -1359,7 +1410,7 @@ function serializeMap(memberExpr, args, ctx) {
     if (stmts.length === 1 && t.isReturnStatement(stmts[0]) && stmts[0].argument) {
       body = stmts[0].argument;
     } else {
-      throw new Error('map() callback body must be a single JSX element (a block body may only contain `return <X/>`; move other logic to a computed value).');
+      throw compileError('map() callback body must be a single JSX element (a block body may only contain `return <X/>`; move other logic to a computed value).', body, ctx);
     }
   }
   body = unwrapParens(body);
@@ -1369,7 +1420,7 @@ function serializeMap(memberExpr, args, ctx) {
   const isConditionalBody = t.isJSXFragment(body) || t.isConditionalExpression(body) ||
     (t.isLogicalExpression(body) && body.operator === '&&');
   if (!isJSXBody && !isConditionalBody) {
-    throw new Error('map() callback body must be a single JSX element.');
+    throw compileError('map() callback body must be a single JSX element.', body, ctx);
   }
 
   // Evaluated outside the loop scope.
@@ -1440,11 +1491,14 @@ function loadInlineComponent(name, ctx) {
 
   let model = null;
   try {
-    const ast = parser.parse(fs.readFileSync(file, 'utf8'), {
+    const source = fs.readFileSync(file, 'utf8');
+    const ast = parser.parse(source, {
+      sourceFilename: file,
       sourceType: 'module',
       plugins: ['jsx', 'typescript'],
     });
     model = analyzeInlineCandidate(ast);
+    ctx.importedSources.set(file, source);
   } catch (e) {
     model = null;
   }
@@ -1547,7 +1601,7 @@ function serializeInlinedComponent(node, name, model, ctx, opts) {
   const subst = new Map();
   const given = new Map();
   for (const attr of node.openingElement.attributes) {
-    if (!t.isJSXAttribute(attr)) throw new Error('Spread `{...obj}` is not supported in Kovo.');
+    if (!t.isJSXAttribute(attr)) throw compileError('Spread `{...obj}` is not supported in Kovo.', attr, ctx);
     const attrName = attr.name.name;
     if (attrName === 'key') continue;
     let value;
@@ -1656,6 +1710,9 @@ function createComponentModel(kind) {
     props: new Map(), // name -> { default: node|null, type: string|null }
     eventProps: new Map(), // onSelect -> 'select'
     state: new Map(), // name -> { init: node }
+    reducerDispatches: new Set(),
+    stores: new Map(),
+    screens: [],
     setters: new Map(), // setName -> name
     refs: new Map(), // name -> { init, dom, elementId }
     computed: new Map(), // name -> { expr } | { fn }
@@ -1667,6 +1724,7 @@ function createComponentModel(kind) {
     bridgedMethods: new Set(),
     bridgedValues: new Set(),
     memberNames: new Set(),
+    memberLocations: new Map(),
     reservedNames: new Set(),
     usedNames: new Set(),
     templateNode: null,
@@ -1693,14 +1751,21 @@ function resolveModuleFile(src, fromFile) {
   return resolveSourceFile(src, fromFile);
 }
 
-function loadModule(file, ctx, root) {
-  if (ctx.moduleCache.has(file)) return ctx.moduleCache.get(file);
-  const ast = parser.parse(fs.readFileSync(file, 'utf8'), {
+function loadModule(file, ctx, root, packaged = false) {
+  if (ctx.moduleCache.has(file)) {
+    const cached = ctx.moduleCache.get(file);
+    cached.packaged ||= packaged;
+    return cached;
+  }
+  const source = fs.readFileSync(file, 'utf8');
+  const ast = parser.parse(source, {
+    sourceFilename: file,
     sourceType: 'module',
     plugins: /\.ts$/.test(file) ? ['typescript'] : ['jsx', 'typescript'],
   });
   stripTypes(ast);
-  const mod = { ast, file, root };
+  const mod = { ast, file, root, packaged };
+  ctx.importedSources.set(file, source);
   ctx.moduleCache.set(file, mod);
   return mod;
 }
@@ -1725,39 +1790,112 @@ function topLevelBinding(ast, name) {
   return null;
 }
 
-/** Finds hook `name` in the module or, through a relative import, in another module. */
+function resolvePackageHook(src, fromFile) {
+  const paths = [path.dirname(path.resolve(fromFile || '.')), process.cwd()];
+  const resolve = (specifier) => {
+    try {
+      return require.resolve(specifier, { paths });
+    } catch {
+      return null;
+    }
+  };
+  const resolved = resolve(src);
+  const parts = src.split('/');
+  const packageName = parts.splice(0, src.startsWith('@') ? 2 : 1).join('/');
+  const manifests = [resolve(`${packageName}/package.json`)];
+  // A package's exports map may hide package.json or expose only CJS builds.
+  for (const dir of paths) {
+    for (let parent = dir; ; parent = path.dirname(parent)) {
+      manifests.push(path.join(parent, 'node_modules', packageName, 'package.json'));
+      if (parent === path.dirname(parent)) break;
+    }
+  }
+  const manifest = manifests.find((file) => file && fs.existsSync(file));
+  if (manifest) {
+    const fromManifest = (entry) => resolveSourceFile(`./${entry}`, manifest);
+    if (parts.length) return fromManifest(parts.join('/')) || resolved;
+    const metadata = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+    for (const entry of [metadata.kovo, metadata.source, metadata.module]) {
+      if (typeof entry !== 'string') continue;
+      const file = fromManifest(entry);
+      if (file) return file;
+    }
+    if (resolved) return resolved;
+    return (typeof metadata.main === 'string' && fromManifest(metadata.main)) || fromManifest('index');
+  }
+  return resolved;
+}
+
+function resolveExportedHook(mod, exported, ctx, visited = new Set()) {
+  const key = `${mod.file}#${exported}`;
+  if (visited.has(key)) return null;
+  visited.add(key);
+  const follow = (source, name) => {
+    const file = resolveHookModule(source.value, mod, ctx);
+    return file && resolveExportedHook(file, name, ctx, visited);
+  };
+  const findLocal = (name) => {
+    const fn = findHookInAst(mod.ast, name);
+    if (fn) return { fn, mod };
+    const binding = topLevelBinding(mod.ast, name);
+    if (binding?.kind !== 'import') return null;
+    return follow(binding.decl.source, importedName(binding.spec));
+  };
+  for (const stmt of mod.ast.program.body) {
+    if (exported === 'default' && t.isExportDefaultDeclaration(stmt)) {
+      const fn = stmt.declaration;
+      if (isFunctionNode(fn) || t.isFunctionDeclaration(fn)) return { fn, mod };
+      return t.isIdentifier(fn) ? findLocal(fn.name) : null;
+    }
+    if (t.isExportNamedDeclaration(stmt)) {
+      if (stmt.declaration && Object.hasOwn(t.getBindingIdentifiers(stmt.declaration), exported)) {
+        return findLocal(exported);
+      }
+      const spec = stmt.specifiers.find((s) => t.isExportSpecifier(s) && propKeyName(s.exported) === exported);
+      if (spec) {
+        return stmt.source ? follow(stmt.source, propKeyName(spec.local)) : findLocal(propKeyName(spec.local));
+      }
+    }
+    if (exported !== 'default' && t.isExportAllDeclaration(stmt)) {
+      const result = follow(stmt.source, exported);
+      if (result) return result;
+    }
+  }
+  return null;
+}
+
+function importedName(spec) {
+  if (t.isImportDefaultSpecifier(spec)) return 'default';
+  return t.isImportSpecifier(spec) ? propKeyName(spec.imported) : null;
+}
+
+function resolveHookModule(src, mod, ctx) {
+  const relative = /^\.\.?\//.test(src);
+  const file = relative ? resolveModuleFile(src, mod.file) : resolvePackageHook(src, mod.file);
+  return file && path.isAbsolute(file) ? loadModule(file, ctx, mod.root, mod.packaged || !relative) : null;
+}
+
+/** Finds hook `name` in the module or through an import. */
 function resolveHook(name, mod, ctx) {
   const local = findHookInAst(mod.ast, name);
   if (local) return { fn: local, mod };
   const binding = topLevelBinding(mod.ast, name);
   if (!binding || binding.kind !== 'import') return null;
   const src = binding.decl.source.value;
-  if (!/^\.\.?\//.test(src)) return { error: `it is imported from "${src}"; only relative imports can be inlined` };
-  const file = resolveModuleFile(src, mod.file);
-  if (!file) return { error: `"${src}" could not be resolved` };
-  const hookMod = loadModule(file, ctx, mod.root);
-  let exported = null;
-  if (t.isImportDefaultSpecifier(binding.spec)) exported = 'default';
-  else if (t.isImportSpecifier(binding.spec)) exported = propKeyName(binding.spec.imported);
-  let localName = exported;
-  for (const stmt of hookMod.ast.program.body) {
-    if (exported === 'default' && t.isExportDefaultDeclaration(stmt)) {
-      const d = stmt.declaration;
-      if (t.isIdentifier(d)) localName = d.name;
-      else if (isFunctionNode(d) || t.isFunctionDeclaration(d)) {
-        if (mod === mod.root) ctx.inlinedHookImports.add(name);
-        return { fn: d, mod: hookMod };
-      }
+  const exported = importedName(binding.spec);
+  try {
+    const hookMod = resolveHookModule(src, mod, ctx);
+    if (!hookMod) {
+      return { error: /^\.\.?\//.test(src) ? `"${src}" could not be resolved` :
+        `it is imported from "${src}", which could not be resolved` };
     }
-    if (t.isExportNamedDeclaration(stmt) && !stmt.declaration) {
-      const spec = stmt.specifiers.find((x) => propKeyName(x.exported) === exported);
-      if (spec) localName = spec.local.name;
-    }
+    const found = exported && resolveExportedHook(hookMod, exported, ctx);
+    if (!found) return { error: `"${src}" has no exported hook "${exported}"` };
+    if (mod === mod.root) ctx.inlinedHookImports.add(name);
+    return found;
+  } catch (err) {
+    return { error: `"${src}" could not be loaded: ${err.message}` };
   }
-  const fn = findHookInAst(hookMod.ast, localName);
-  if (!fn) return { error: `"${src}" has no exported hook "${exported}"` };
-  if (mod === mod.root) ctx.inlinedHookImports.add(name);
-  return { fn, mod: hookMod };
 }
 
 /** Names read under `nodePath` that resolve to top-level bindings of `mod` (hooks excluded). */
@@ -1772,6 +1910,65 @@ function freeModuleNames(nodePath, mod) {
     },
   });
   return names;
+}
+
+function canonicalDirectory(file) {
+  const dir = path.dirname(path.resolve(file));
+  return fs.existsSync(dir) ? fs.realpathSync(dir) : dir;
+}
+
+function emitModuleDependency(node, name, mod, ctx) {
+  const clone = t.cloneNode(node, true);
+  traverse(t.file(t.program([clone])), {
+    Program(p) {
+      for (const dep of freeModuleNames(p, mod)) if (dep !== name) importModuleDependency(dep, mod, ctx);
+      p.stop();
+    },
+  });
+  ctx.extraHelpers.push(generator(clone).code);
+}
+
+function copyTypedPackageImport(file, name, spec, mod, ctx) {
+  const imported = importedName(spec);
+  if (!imported) return false;
+  const dependency = loadModule(file, ctx, mod.root, true);
+  const declare = (value) => t.variableDeclaration('const', [t.variableDeclarator(t.identifier(name), value)]);
+  for (const stmt of dependency.ast.program.body) {
+    let local;
+    if (imported === 'default' && t.isExportDefaultDeclaration(stmt)) {
+      const decl = stmt.declaration;
+      if (t.isFunctionDeclaration(decl) || t.isClassDeclaration(decl)) {
+        local = decl.id?.name;
+        if (!local) {
+          const expr = t.toExpression(t.cloneNode(decl, true));
+          emitModuleDependency(declare(expr), name, dependency, ctx);
+          return true;
+        }
+      } else if (t.isIdentifier(decl)) {
+        local = decl.name;
+      } else if (t.isExpression(decl)) {
+        emitModuleDependency(declare(t.cloneNode(decl, true)), name, dependency, ctx);
+        return true;
+      }
+    } else if (t.isExportNamedDeclaration(stmt) && !stmt.source) {
+      if (stmt.declaration && Object.hasOwn(t.getBindingIdentifiers(stmt.declaration), imported)) local = imported;
+      else {
+        const entry = stmt.specifiers.find((item) => t.isExportSpecifier(item) && propKeyName(item.exported) === imported);
+        if (entry) local = propKeyName(entry.local);
+      }
+    }
+    if (!local) continue;
+    const binding = topLevelBinding(dependency.ast, local);
+    if (!binding || binding.kind !== 'decl') return false;
+    if (name === local) {
+      emitModuleDependency(binding.node, name, dependency, ctx);
+    } else {
+      importModuleDependency(local, dependency, ctx);
+      ctx.extraHelpers.push(generator(declare(t.identifier(local))).code);
+    }
+    return true;
+  }
+  return false;
 }
 
 /** Copies an imported hook's module-level dependency into the compiled file. */
@@ -1796,21 +1993,18 @@ function importModuleDependency(name, mod, ctx) {
   if (binding.kind === 'import') {
     let src = binding.decl.source.value;
     if (KOVO_MODULES.has(src)) return;
-    if (/^\.\.?\//.test(src) && ctx.filename && path.isAbsolute(ctx.filename)) {
-      src = path.relative(path.dirname(ctx.filename), path.resolve(path.dirname(mod.file), src)).replace(/\\/g, '/');
+    if (/^\.\.?\//.test(src) && ctx.filename && path.isAbsolute(mod.file)) {
+      // The Vela toolkit loads JavaScript from npm but does not strip TypeScript there.
+      const file = mod.packaged && resolveModuleFile(src, mod.file);
+      if (file && /\.tsx?$/.test(file) && copyTypedPackageImport(file, name, binding.spec, mod, ctx)) return;
+      src = path.relative(canonicalDirectory(ctx.filename), path.resolve(canonicalDirectory(mod.file), src)).replace(/\\/g, '/');
       if (!src.startsWith('.')) src = `./${src}`;
     }
+    if (src === '@system.device' && t.isImportDefaultSpecifier(binding.spec)) ctx.deviceImport ||= name;
     ctx.extraImports.push(generator(t.importDeclaration([t.cloneNode(binding.spec)], t.stringLiteral(src)), { jsescOption: { quotes: 'single' } }).code);
     return;
   }
-  const node = t.cloneNode(binding.node, true);
-  traverse(t.file(t.program([node])), {
-    Program(p) {
-      for (const dep of freeModuleNames(p, mod)) if (dep !== name) importModuleDependency(dep, mod, ctx);
-      p.stop();
-    },
-  });
-  ctx.extraHelpers.push(generator(node).code);
+  emitModuleDependency(binding.node, name, mod, ctx);
 }
 
 /** Normalizes the props parameter: `({ a = 1 })` or `(props)` + `props.a`. */
@@ -1819,7 +2013,8 @@ function collectProps(fnPath, model, ctx, propTypes) {
   if (!p0Path || !p0Path.node) return;
   const p0 = p0Path.node;
 
-  const addProp = (name, def) => {
+  const addProp = (name, def, node) => {
+    model.memberLocations.set(name, node);
     if (/^on[A-Z]/.test(name)) {
       model.eventProps.set(name, lowerFirst(name.slice(2)));
       return;
@@ -1846,7 +2041,7 @@ function collectProps(fnPath, model, ctx, propTypes) {
         continue;
       }
       if (local.name !== key) fnPath.scope.rename(local.name, key);
-      addProp(key, def);
+      addProp(key, def, prop.key);
     }
   } else if (t.isIdentifier(p0)) {
     const binding = fnPath.scope.getBinding(p0.name);
@@ -1854,7 +2049,7 @@ function collectProps(fnPath, model, ctx, propTypes) {
       const parent = ref.parentPath;
       if (parent.isMemberExpression({ object: ref.node }) && !parent.node.computed) {
         const key = parent.node.property.name;
-        addProp(key, null);
+        addProp(key, null, parent.node.property);
         parent.replaceWith(t.identifier(key));
       } else {
         ctx.warn(`"${p0.name}" is used as a whole object; only "${p0.name}.x" access is supported.`);
@@ -1875,7 +2070,7 @@ function inlineHook(name, call, pattern, model, ctx, mod, depth) {
   }
   const hook = resolved.fn;
   const hookMod = resolved.mod;
-  if (depth > 10) throw new Error(`Custom hook ${name}() recursion is too deep.`);
+  if (depth > 10) throw compileError(`Custom hook ${name}() recursion is too deep.`, call, ctx);
 
   const clone = t.cloneNode(hook, true);
   const fnExpr = t.isFunctionDeclaration(clone)
@@ -2035,7 +2230,11 @@ function processComponentStatement(stmt, model, ctx, mod, depth, isRoot) {
     const call = stmt.expression;
     const name = calleeName(call);
     if (name === 'useEffect' || name === 'useLayoutEffect') {
-      model.effects.push({ fn: call.arguments[0], deps: call.arguments[1] || null });
+      model.effects.push({ fn: call.arguments[0], deps: call.arguments[1] || null, hook: name });
+      return;
+    }
+    if (name === 'useReducer' || name === 'useAppStore' || name === 'useScreenShape') {
+      processDeclarator({ id: null, init: call }, 'const', model, ctx, mod, depth);
       return;
     }
     if (/^use[A-Z]/.test(name) && !KNOWN_HOOKS.has(name)) {
@@ -2053,16 +2252,64 @@ function processComponentStatement(stmt, model, ctx, mod, depth, isRoot) {
       if (t.isReturnStatement(n)) hasReturn = true;
     });
     if (hasReturn) {
-      throw new Error('Early returns are not supported in components. Use a ternary or `cond && <X/>` inside the returned JSX.');
+      throw compileError('Early returns are not supported in components. Use a ternary or `cond && <X/>` inside the returned JSX.', stmt, ctx);
     }
   }
   if (t.isEmptyStatement(stmt)) return;
   ctx.warn(`Statement ignored in component body (move it into a function or useEffect): ${exprSource(stmt).slice(0, 60)}`);
 }
 
+const SCREEN_DEFAULTS = { shape: 'circle', width: 466, height: 466 };
+const SCREEN_FLAGS = { isCircle: 'circle', isRect: 'rect', isPill: 'pill-shaped' };
+
+function processScreenShape(id, model, ctx) {
+  const screen = { fields: new Map(), objectName: null };
+  const addState = (name, init) => model.state.set(name, { init: t.valueToNode(init), keep: true });
+
+  if (t.isIdentifier(id)) {
+    screen.objectName = id.name;
+    addState(id.name, { ...SCREEN_DEFAULTS, isCircle: true, isRect: false, isPill: false });
+  } else if (t.isObjectPattern(id) && id.properties.every((p) =>
+    t.isObjectProperty(p) && !p.computed && t.isIdentifier(p.value) &&
+    (Object.hasOwn(SCREEN_DEFAULTS, propKeyName(p.key)) || Object.hasOwn(SCREEN_FLAGS, propKeyName(p.key))))) {
+    const fields = id.properties.map((p) => [propKeyName(p.key), p.value.name]);
+    for (const [field, name] of fields) {
+      if (!Object.hasOwn(SCREEN_DEFAULTS, field)) continue;
+      addState(name, SCREEN_DEFAULTS[field]);
+      screen.fields.set(name, field);
+    }
+    const flags = fields.filter(([field]) => Object.hasOwn(SCREEN_FLAGS, field));
+    if (flags.length) {
+      let shape = fields.find(([field]) => field === 'shape')?.[1];
+      if (!shape) {
+        shape = uniqueComponentName('kovoShape', model, ctx);
+        addState(shape, SCREEN_DEFAULTS.shape);
+        screen.fields.set(shape, 'shape');
+      }
+      for (const [field, name] of flags) {
+        model.computed.set(name, { expr: t.binaryExpression('===', t.identifier(shape), t.stringLiteral(SCREEN_FLAGS[field])) });
+      }
+    }
+  } else {
+    ctx.warn('useScreenShape() expects an identifier or destructured screen fields.');
+    return;
+  }
+  model.screens.push(screen);
+}
+
+function uniqueComponentName(base, model, ctx) {
+  let name = base;
+  let suffix = 0;
+  while (model.reservedNames.has(name) || model.usedNames.has(name) || ctx.moduleBindings.has(name) ||
+    ctx.extraBindings.has(name) || ctx.generatedNames.has(name)) name = `${base}${++suffix}`;
+  ctx.generatedNames.add(name);
+  return name;
+}
+
 function processDeclarator(decl, declKind, model, ctx, mod, depth) {
   const init = decl.init;
   const id = decl.id;
+  for (const [name, node] of Object.entries(t.getBindingIdentifiers(id))) model.memberLocations.set(name, node);
   const hook = t.isCallExpression(init) ? calleeName(init) : '';
 
   if (hook === 'useState') {
@@ -2080,6 +2327,53 @@ function processDeclarator(decl, declKind, model, ctx, mod, depth) {
     if (t.isIdentifier(setterId)) model.setters.set(setterId.name, stateId.name);
     return;
   }
+  if (hook === 'useReducer') {
+    if (!t.isArrayPattern(id)) {
+      ctx.warn('useReducer() result must be array-destructured: const [state, dispatch] = useReducer(...).');
+    }
+    if (init.arguments.length < 2) ctx.warn('useReducer() requires at least 2 arguments.');
+    if (!t.isArrayPattern(id) || init.arguments.length < 2) return;
+    const [state, dispatch] = id.elements;
+    const [reducer, initialArg, initializer] = init.arguments;
+    if (!t.isIdentifier(state) || !t.isIdentifier(dispatch)) {
+      ctx.warn('useReducer() requires state and dispatch identifiers.');
+      return;
+    }
+    model.state.set(state.name, {
+      init: initializer ? t.callExpression(initializer, [initialArg]) : initialArg,
+      dynamic: Boolean(initializer),
+      keep: true,
+    });
+    const action = t.identifier(uniqueComponentName('kovoAction', model, ctx));
+    const call = t.callExpression(reducer, [thisMember(state.name), action]);
+    for (const fn of [reducer, initializer]) {
+      if (t.isIdentifier(fn)) ctx.reducerDependencies.add(fn.name);
+    }
+    model.reducerDispatches.add(dispatch.name);
+    model.methods.set(dispatch.name, t.arrowFunctionExpression([action],
+      t.blockStatement([t.expressionStatement(t.assignmentExpression('=', thisMember(state.name), call))])));
+    return;
+  }
+  if (hook === 'useAppStore') {
+    const [key, fallback = t.nullLiteral()] = init.arguments;
+    if (!t.isStringLiteral(key)) {
+      ctx.warn('useAppStore() requires a string literal key.');
+      return;
+    }
+    const [state, setter] = t.isArrayPattern(id) ? id.elements : [];
+    if (!t.isIdentifier(state) || (setter && !t.isIdentifier(setter))) {
+      ctx.warn('useAppStore() result must be array-destructured: const [value, setValue] = useAppStore(...).');
+      return;
+    }
+    model.state.set(state.name, { init: fallback, keep: true, store: true });
+    model.stores.set(state.name, { key, fallback, subscriber: uniqueComponentName('kovoStoreSub' + model.stores.size, model, ctx) });
+    if (setter) model.setters.set(setter.name, state.name);
+    return;
+  }
+  if (hook === 'useScreenShape') {
+    processScreenShape(id, model, ctx);
+    return;
+  }
   if (hook === 'useRef') {
     if (t.isIdentifier(id)) model.refs.set(id.name, { init: init.arguments[0] || t.nullLiteral(), dom: false, elementId: id.name });
     return;
@@ -2094,7 +2388,7 @@ function processDeclarator(decl, declKind, model, ctx, mod, depth) {
   }
   if (/^use[A-Z]/.test(hook)) {
     if (KNOWN_HOOKS.has(hook)) return;
-    if (['useContext', 'useReducer', 'useId', 'useTransition', 'useDeferredValue'].includes(hook)) {
+    if (['useContext', 'useId', 'useTransition', 'useDeferredValue'].includes(hook)) {
       ctx.warn(`${hook}() is not supported by Kovo.`);
       return;
     }
@@ -2154,13 +2448,14 @@ function markDomRefs(model) {
   });
 }
 
-function validateMemberNames(model) {
+function validateMemberNames(model, fnPath, ctx) {
   const check = (name, what) => {
+    const node = model.memberLocations.get(name) || fnPath.scope.getBinding(name)?.identifier || fnPath.node;
     if (/^[$_]/.test(name)) {
-      throw new Error(`${what} "${name}" cannot start with $ or _ (reserved by Vela).`);
+      throw compileError(`${what} "${name}" cannot start with $ or _ (reserved by Vela).`, node, ctx);
     }
     if (RESERVED_NAMES.has(name)) {
-      throw new Error(`${what} "${name}" is a reserved Vela name (for, if, elif, else, show, tid).`);
+      throw compileError(`${what} "${name}" is a reserved Vela name (for, if, elif, else, show, tid).`, node, ctx);
     }
   };
   for (const n of model.state.keys()) check(n, 'State');
@@ -2192,7 +2487,7 @@ function analyzeFunctionComponent(fnPath, ast, ctx, propTypes) {
 
   classifyDerived(model, ctx);
   markDomRefs(model);
-  validateMemberNames(model);
+  validateMemberNames(model, fnPath, ctx);
 
   for (const map of [model.state, model.props, model.eventProps, model.refs, model.computed,
     model.methods, model.constants, model.setters]) {
@@ -2249,6 +2544,12 @@ function rewriteFunction(fnNode, model, ctx) {
         const name = callee.name;
         if (model.setters.has(name)) {
           const stateName = model.setters.get(name);
+          const store = model.stores.get(stateName);
+          if (store) {
+            const value = p.node.arguments[0] || t.identifier('undefined');
+            p.replaceWith(t.callExpression(t.identifier('kovoStoreSet'), [self(p), t.cloneNode(store.key), value]));
+            return;
+          }
           const target = () => member(p, stateName);
           const argPath = p.get('arguments.0');
           let rhs;
@@ -2306,14 +2607,17 @@ function rewriteFunction(fnNode, model, ctx) {
         if (isCallee) return;
         // Setter used as a value: a function that behaves like React's setter.
         const stateName = model.setters.get(name);
-        const v = t.identifier('v');
+        const store = model.stores.get(stateName);
+        const v = t.identifier(store ? 'kovoValue' : 'v');
         const target = member(p, stateName);
-        p.replaceWith(t.arrowFunctionExpression([v], t.assignmentExpression('=', target,
-          t.conditionalExpression(
+        const update = store
+          ? t.callExpression(t.identifier('kovoStoreSet'), [self(p), t.cloneNode(store.key), v])
+          : t.assignmentExpression('=', target, t.conditionalExpression(
             t.binaryExpression('===', t.unaryExpression('typeof', v), t.stringLiteral('function')),
             t.callExpression(v, [t.cloneNode(target)]),
             v,
-          ))));
+          ));
+        p.replaceWith(t.arrowFunctionExpression([v], update));
         p.skip();
         return;
       }
@@ -2425,9 +2729,158 @@ function hasTopLevelReturn(block, bare = false) {
 const thisMember = (name) => t.memberExpression(t.thisExpression(), t.identifier(name));
 const callThis = (name, args = []) => t.expressionStatement(t.callExpression(thisMember(name), args));
 
+function buildStoreLifecycle(model, ctx, lifecycle) {
+  if (!model.stores.size) return;
+  ctx.usesKovoStore = true;
+  const store = t.identifier('kovoStoreDef');
+  const ensure = () => t.variableDeclaration('const', [
+    t.variableDeclarator(t.cloneNode(store), t.callExpression(t.identifier('kovoStoreEnsure'), [t.thisExpression()])),
+  ]);
+  const assign = (target, value) => t.expressionStatement(t.assignmentExpression('=', target, value));
+  const block = { onInit: [ensure()], onShow: [ensure()], onDestroy: [ensure()] };
+  for (const [name, { key, fallback, subscriber }] of model.stores) {
+    const table = (field) => t.memberExpression(t.cloneNode(store), t.identifier(field));
+    const entry = (field) => t.memberExpression(table(field), t.cloneNode(key), true);
+    const value = t.identifier('kovoValue');
+    const subs = () => entry('kovoStoreSubs');
+    block.onInit.push(
+      t.ifStatement(t.unaryExpression('!', t.binaryExpression('in', t.cloneNode(key), table('kovoStore'))),
+        assign(entry('kovoStore'), t.cloneNode(fallback, true))),
+      assign(thisMember(name), entry('kovoStore')),
+      assign(thisMember(subscriber), t.arrowFunctionExpression([value], t.blockStatement([
+        assign(thisMember(name), value),
+      ]))),
+      t.ifStatement(t.unaryExpression('!', subs()), assign(subs(), t.arrayExpression([]))),
+      t.expressionStatement(t.callExpression(t.memberExpression(subs(), t.identifier('push')), [thisMember(subscriber)])),
+    );
+    block.onShow.push(assign(thisMember(name), entry('kovoStore')));
+    block.onDestroy.push(
+      t.ifStatement(subs(), assign(subs(), t.callExpression(t.memberExpression(subs(), t.identifier('filter')), [
+        t.arrowFunctionExpression([value], t.binaryExpression('!==', value, thisMember(subscriber))),
+      ]))),
+      assign(thisMember(subscriber), t.nullLiteral()),
+    );
+  }
+  for (const [hook, statements] of Object.entries(block)) lifecycle[hook].push(t.blockStatement(statements));
+}
+
+function buildScreenLifecycle(model, ctx, lifecycle) {
+  if (!model.screens.length) return;
+  const deviceImport = ctx.deviceImport;
+  const device = deviceImport || uniqueComponentName('kovoDevice', model, ctx);
+  if (!deviceImport) ctx.extraImports.push(`import ${device} from '@system.device'`);
+  const info = t.identifier('kovoInfo');
+  const read = (field) => t.memberExpression(info, t.identifier('screen' + field[0].toUpperCase() + field.slice(1)));
+  const assign = (name, value) => t.expressionStatement(t.assignmentExpression('=', thisMember(name), value));
+  const updates = [];
+  for (const { fields, objectName } of model.screens) {
+    for (const [name, field] of fields) {
+      updates.push(assign(name, t.logicalExpression('||', read(field), thisMember(name))));
+    }
+    if (!objectName) continue;
+    const fieldValue = (field) => t.logicalExpression('||', read(field),
+      t.memberExpression(thisMember(objectName), t.identifier(field)));
+    const shape = t.identifier('kovoScreenShape');
+    updates.push(t.blockStatement([
+      t.variableDeclaration('const', [t.variableDeclarator(shape, fieldValue('shape'))]),
+      assign(objectName, t.objectExpression([
+        t.objectProperty(t.identifier('shape'), shape),
+        ...['width', 'height'].map((field) => t.objectProperty(t.identifier(field), fieldValue(field))),
+        ...Object.entries(SCREEN_FLAGS).map(([flag, value]) =>
+          t.objectProperty(t.identifier(flag), t.binaryExpression('===', shape, t.stringLiteral(value)))),
+      ])),
+    ]));
+  }
+  lifecycle.onInit.push(t.expressionStatement(t.callExpression(t.memberExpression(t.identifier(device), t.identifier('getInfo')), [
+    t.objectExpression([t.objectProperty(t.identifier('success'), t.arrowFunctionExpression([info], t.blockStatement([
+      t.ifStatement(info, t.blockStatement(updates)),
+    ])))]),
+  ])));
+}
+
+function guardAsyncEffect(block, model, ctx, hook, destroyed) {
+  const fn = t.functionExpression(null, [], t.cloneNode(block, true), false, true);
+  const statements = new Set();
+  const guardedBodies = new Set();
+  const lifted = new WeakSet();
+  const guard = () => t.ifStatement(thisMember(destroyed), t.returnStatement());
+  const awaitTarget = (statement) => {
+    if (statement.isIfStatement()) return statement.get('test');
+    if (!statement.isExpressionStatement() && !statement.isReturnStatement()) return null;
+    const expr = statement.get(statement.isReturnStatement() ? 'argument' : 'expression');
+    if (expr.isCallExpression() && expr.node.arguments.length === 1 &&
+        t.isIdentifier(expr.node.callee) && !expr.scope.hasBinding(expr.node.callee.name, true) &&
+        model.memberNames.has(expr.node.callee.name)) return expr.get('arguments.0');
+    if (expr.isAssignmentExpression({ operator: '=' }) &&
+        (t.isIdentifier(expr.node.left) || t.isMemberExpression(expr.node.left) && t.isThisExpression(expr.node.left.object))) {
+      return expr.get('right');
+    }
+    return statement.isReturnStatement() ? expr : null;
+  };
+  traverse(t.file(t.program([t.expressionStatement(fn)])), {
+    Function(p) {
+      if (p.node !== fn) p.skip();
+    },
+    AwaitExpression(p) {
+      if (lifted.has(p.node)) return;
+      const statement = p.findParent((parent) => parent.isStatement() &&
+        (parent.inList && (parent.parentPath.isBlockStatement() || parent.parentPath.isSwitchCase()) ||
+        ['body', 'consequent', 'alternate'].includes(parent.key)));
+      if (!statement) return;
+      // Keep state writes and returns after the guard when they consume an awaited expression.
+      const target = awaitTarget(statement);
+      if (target && p.find((current) => current === target)) {
+        let n = 0;
+        let name;
+        do name = `kovoAwaited${n++}`; while (p.scope.hasBinding(name) || p.scope.hasGlobal(name) ||
+          model.memberNames.has(name) || ctx.moduleBindings.has(name) || ctx.generatedNames.has(name));
+        ctx.generatedNames.add(name);
+        const awaited = target.node;
+        t.traverseFast(awaited, (node) => {
+          if (t.isAwaitExpression(node)) lifted.add(node);
+        });
+        target.replaceWith(t.identifier(name));
+        statement.insertBefore([
+          t.variableDeclaration('const', [t.variableDeclarator(t.identifier(name), awaited)]),
+          guard(),
+        ]);
+        p.skip();
+        return;
+      }
+      // A test suspends before its body runs, so guard the chosen branch as well.
+      const boundary = p.find((current) => current.parentPath === statement);
+      if (boundary && ['test', 'init', 'update', 'right'].includes(boundary.key) &&
+          (statement.isIfStatement() || statement.isLoop())) guardedBodies.add(statement);
+      statements.add(statement);
+    },
+    ReturnStatement(p) {
+      if (isFunctionNode(p.node.argument)) {
+        ctx.warn(`async ${hook}() returns a Promise, not a cleanup function; run async work inside an inner async function if you need a cleanup.`);
+      }
+    },
+  });
+  for (const statement of statements) statement.insertAfter(guard());
+  for (const statement of guardedBodies) {
+    const guardBody = (body) => {
+      if (!body) return body;
+      if (!t.isBlockStatement(body)) return t.blockStatement([guard(), body]);
+      body.body.unshift(guard());
+      return body;
+    };
+    if (statement.isIfStatement()) {
+      statement.node.consequent = guardBody(statement.node.consequent);
+      statement.node.alternate = guardBody(statement.node.alternate);
+    } else {
+      statement.node.body = guardBody(statement.node.body);
+    }
+  }
+  fn.body.body.unshift(guard());
+  return fn;
+}
+
 function buildFunctionScript(model, ctx) {
   const props = [];
-  const lifecycle = { onInit: [], onReady: [], onDestroy: [] };
+  const lifecycle = { onInit: [], onReady: [], onShow: [], onDestroy: [] };
   const extraMethods = [];
 
   // props
@@ -2470,8 +2923,8 @@ function buildFunctionScript(model, ctx) {
 
   // data: pages use `protected` so in-app router params can override values.
   const data = [];
-  for (const [name, { init }] of model.state) {
-    if (!uiNames.has(name)) {
+  for (const [name, { init, dynamic, keep, store }] of model.state) {
+    if (!keep && !uiNames.has(name)) {
       if (model.kind === 'component' && ctx.options.trimData !== false) {
         lifecycle.onInit.push(t.expressionStatement(t.assignmentExpression('=', thisMember(name), t.cloneNode(init, true))));
         continue;
@@ -2483,11 +2936,12 @@ function buildFunctionScript(model, ctx) {
         );
       }
     }
-    if (isStaticInit(init, model)) {
+    if (!dynamic && (store ? t.isLiteral(init) || t.isObjectExpression(init) || t.isArrayExpression(init)
+      : isStaticInit(init, model))) {
       data.push(t.objectProperty(t.identifier(name), t.cloneNode(init, true)));
     } else {
       data.push(t.objectProperty(t.identifier(name), t.nullLiteral()));
-      lifecycle.onInit.push(t.expressionStatement(t.assignmentExpression('=', thisMember(name), t.cloneNode(init, true))));
+      if (!store) lifecycle.onInit.push(t.expressionStatement(t.assignmentExpression('=', thisMember(name), t.cloneNode(init, true))));
     }
   }
   for (const [name, init] of model.constants) {
@@ -2508,16 +2962,24 @@ function buildFunctionScript(model, ctx) {
       t.objectExpression([t.objectProperty(t.identifier('current'), t.cloneNode(ref.init, true))]))));
   }
 
+  buildStoreLifecycle(model, ctx, lifecycle);
+  buildScreenLifecycle(model, ctx, lifecycle);
+
   // effects
   let warnedNoDeps = false;
+  let destroyed;
   model.effects.forEach((eff, i) => {
     if (!isFunctionNode(eff.fn)) {
       ctx.warn('useEffect() expects a function.');
       return;
     }
+    const isAsync = Boolean(eff.fn.async);
+    if (isAsync) destroyed ||= uniqueComponentName('kovoDestroyed', model, ctx);
     let block = eff.fn.body;
-    if (!t.isBlockStatement(block)) block = t.blockStatement([t.expressionStatement(block)]);
-    const hasCleanup = hasTopLevelReturn(block);
+    if (!t.isBlockStatement(block)) block = t.blockStatement([
+      isAsync ? t.returnStatement(block) : t.expressionStatement(block),
+    ]);
+    const hasCleanup = !isAsync && hasTopLevelReturn(block);
     if (!hasCleanup) {
       let interval = false;
       t.traverseFast(block, (n) => {
@@ -2541,7 +3003,7 @@ function buildFunctionScript(model, ctx) {
     const hook = usesDom ? 'onReady' : 'onInit';
 
     // A guard `return;` must stay inside its own method, or it would leave onInit.
-    if (!hasCleanup && paths.length === 0 && !hasTopLevelReturn(block, true)) {
+    if (!isAsync && !hasCleanup && paths.length === 0 && !hasTopLevelReturn(block, true)) {
       const scoped = block.body.some((st) => t.isVariableDeclaration(st) && st.kind !== 'var' ||
         t.isFunctionDeclaration(st) || t.isClassDeclaration(st));
       const cloned = t.cloneNode(block, true);
@@ -2561,7 +3023,8 @@ function buildFunctionScript(model, ctx) {
           t.callExpression(t.arrowFunctionExpression([], t.cloneNode(block, true)), []))),
       ]
       : t.cloneNode(block, true).body;
-    extraMethods.push([methodName, t.functionExpression(null, [], t.blockStatement(stmts))]);
+    const fn = isAsync ? guardAsyncEffect(block, model, ctx, eff.hook, destroyed) : t.functionExpression(null, [], t.blockStatement(stmts));
+    extraMethods.push([methodName, fn]);
     lifecycle[hook].push(callThis(methodName));
     for (const p of paths) {
       lifecycle[hook].push(callThis('$watch', [t.stringLiteral(p), t.stringLiteral(methodName)]));
@@ -2573,6 +3036,10 @@ function buildFunctionScript(model, ctx) {
       ));
     }
   });
+
+  if (destroyed) {
+    lifecycle.onDestroy.unshift(t.expressionStatement(t.assignmentExpression('=', thisMember(destroyed), t.booleanLiteral(true))));
+  }
 
   // computed
   if (model.computed.size) {
@@ -2670,6 +3137,8 @@ function resolveExportedFunction(programPath, decl) {
 }
 
 function buildUxContent(source, filename, options = {}) {
+  const ctx = createContext(filename, options);
+  ctx.source = source;
   let ast;
   try {
     ast = parser.parse(source, {
@@ -2678,20 +3147,10 @@ function buildUxContent(source, filename, options = {}) {
     });
   } catch (e) {
     if (e instanceof SyntaxError) {
-      const loc = e.loc || { line: 0, column: 0 };
-      const lines = source.split('\n');
-      const ctxLine = lines[loc.line - 1] || '';
-      throw new Error(
-        `[vela-ux] Syntax error in ${filename}:${loc.line}:${loc.column}\n` +
-        `  ${ctxLine}\n` +
-        `  ${'~'.repeat(Math.max(1, loc.column - 1))}^\n` +
-        `  ${e.message}`
-      );
+      throw compileError(`Syntax error in ${filename}: ${e.message}`, { loc: { start: e.loc } }, ctx);
     }
     throw new Error(`[vela-ux] Failed to parse ${filename}: ${e.message}`);
   }
-
-  const ctx = createContext(filename, options);
 
   // Prop types come from TS annotations, so read them before stripping types.
   let propTypes = new Map();
@@ -2706,10 +3165,25 @@ function buildUxContent(source, filename, options = {}) {
   ctx.moduleBindings = collectModuleBindings(ast);
 
   const importNodes = [];
+  const externalStyles = [];
   for (const stmt of ast.program.body) {
     if (!t.isImportDeclaration(stmt)) continue;
     const src = stmt.source.value;
     if (KOVO_MODULES.has(src)) continue;
+    const styleExtension = /\.(css|less|scss)$/i.exec(src)?.[1].toLowerCase();
+    if (styleExtension && stmt.specifiers.every((spec) => t.isImportDefaultSpecifier(spec))) {
+      try {
+        if (!filename || !fs.existsSync(filename)) throw new Error('source filename is unavailable');
+        const css = fs.readFileSync(path.resolve(path.dirname(filename), src), 'utf8');
+        externalStyles.push({ css, lang: styleExtension === 'css' ? null : styleExtension });
+      } catch (err) {
+        ctx.warn(`Stylesheet "${src}" could not be read: ${err.message}`);
+      }
+      continue;
+    }
+    if (src === '@system.device') {
+      ctx.deviceImport ||= stmt.specifiers.find((spec) => t.isImportDefaultSpecifier(spec))?.local.name;
+    }
     const isRelativeOrComp = /^\.\.?\//.test(src) || /\.(ux|tsx?)$/.test(src);
     if (isRelativeOrComp) {
       for (const spec of stmt.specifiers) {
@@ -2731,6 +3205,7 @@ function buildUxContent(source, filename, options = {}) {
   let templateSourceLine = 0;
   let styleSourceLine = 0;
   let exportDefaultLine = 0;
+  let exportDefaultNode = null;
   let componentPathNode = null;
 
   traverse(ast, {
@@ -2762,6 +3237,7 @@ function buildUxContent(source, filename, options = {}) {
       }
     },
     ExportDefaultDeclaration(p) {
+      exportDefaultNode = p.node;
       exportDefaultLine = getLineNumber(p.node);
       const declPath = p.get('declaration');
       const decl = declPath.node;
@@ -2784,8 +3260,9 @@ function buildUxContent(source, filename, options = {}) {
 
       if (!t.isObjectExpression(decl)) {
         const got = exprSource(decl).substring(0, 60);
-        throw new Error(
-          `[vela-ux] export default must be an object expression or function expression at ${filename}, got: ${got}`
+        throw compileError(
+          `[vela-ux] export default must be an object expression or function expression at ${filename}, got: ${got}`,
+          decl, ctx,
         );
       }
       const propByName = {};
@@ -2803,8 +3280,9 @@ function buildUxContent(source, filename, options = {}) {
         else if (t.isJSXFragment(tv)) templateXml = serializeRootFragment(tv, ctx);
         else {
           const got = exprSource(tv).substring(0, 40);
-          throw new Error(
-            `[vela-ux] template must be a JSX element or fragment at ${filename}, got: ${got}`
+          throw compileError(
+            `[vela-ux] template must be a JSX element or fragment at ${filename}, got: ${got}`,
+            tv || propByName.template, ctx,
           );
         }
       }
@@ -2815,8 +3293,9 @@ function buildUxContent(source, filename, options = {}) {
         const css = cssFromNode(sv);
         if (css === null) {
           const got = exprSource(sv).substring(0, 40);
-          throw new Error(
-            `[vela-ux] style must be a string or template literal at ${filename}, got: ${got}`
+          throw compileError(
+            `[vela-ux] style must be a string or template literal at ${filename}, got: ${got}`,
+            sv || propByName.style, ctx,
           );
         }
         styleCss = css;
@@ -2856,26 +3335,31 @@ function buildUxContent(source, filename, options = {}) {
     },
   });
 
-  for (const stmt of ast.program.body) {
+  for (let stmt of ast.program.body) {
+    if (t.isExportNamedDeclaration(stmt) && stmt.declaration) {
+      const bindings = t.getBindingIdentifiers(stmt.declaration);
+      if (Object.keys(bindings).some((name) => ctx.reducerDependencies.has(name))) stmt = stmt.declaration;
+    }
     if (t.isFunctionDeclaration(stmt)) {
       const fnName = stmt.id ? stmt.id.name : '';
-      if (/^use[A-Z]/.test(fnName) || /^[A-Z]/.test(fnName)) continue;
+      if (!ctx.reducerDependencies.has(fnName) && (/^use[A-Z]/.test(fnName) || /^[A-Z]/.test(fnName))) continue;
       helperLines.push(generator(stmt).code);
     } else if (t.isVariableDeclaration(stmt)) {
       const skip = stmt.declarations.some((d) =>
         t.isIdentifier(d.id) && (
           d.id.name === 'style' ||
           d === componentPathNode ||
-          (isFunctionNode(d.init) && (/^use[A-Z]/.test(d.id.name) || /^[A-Z]/.test(d.id.name)))
+          (isFunctionNode(d.init) && !ctx.reducerDependencies.has(d.id.name) && (/^use[A-Z]/.test(d.id.name) || /^[A-Z]/.test(d.id.name)))
         ));
       if (!skip) helperLines.push(generator(stmt).code);
     }
   }
   helperLines.unshift(...ctx.extraHelpers);
   if (ctx.usesKovoArgs) helperLines.push(KOVO_ARGS_HELPER);
+  if (ctx.usesKovoStore) helperLines.push(KOVO_STORE_HELPERS);
 
   if (!templateXml && !scriptPropLines) {
-    throw new Error(`[vela-ux] No \`template\` property found in export default of ${filename}.`);
+    throw compileError(`[vela-ux] No \`template\` property found in export default of ${filename}.`, exportDefaultNode || ast.program, ctx);
   }
 
   // Component imports are template-level (<import>), not script imports.
@@ -2898,6 +3382,15 @@ function buildUxContent(source, filename, options = {}) {
     .map((imp) => generator(imp).code)
     .concat(ctx.extraImports);
 
+  if (externalStyles.length) {
+    for (const { lang } of externalStyles) {
+      if (lang && styleLang && lang !== styleLang) {
+        ctx.warn(`Incompatible stylesheet languages: "${styleLang}" and "${lang}".`);
+      }
+      styleLang ||= lang;
+    }
+    styleCss = [...externalStyles.map(({ css }) => css), styleCss].filter((css) => css.trim()).join('\n');
+  }
   if (ctx.inlineStyles.length) {
     styleCss = [styleCss, ...ctx.inlineStyles].filter((s) => s.trim()).join('\n');
   }

@@ -1166,3 +1166,292 @@ describe('TypeScript', () => {
     assert.doesNotMatch(script(content), /const App/);
   });
 });
+
+describe('Compiler v3 features', () => {
+  function loadViewModel(content, ...bindings) {
+    const code = script(content).slice('<script>'.length, -'</script>'.length);
+    const ast = require('@babel/parser').parse(code, { sourceType: 'module' });
+    const generator = require('@babel/generator').default;
+    const body = ast.program.body
+      .filter((node) => node.type !== 'ImportDeclaration')
+      .map((node) => node.type === 'ExportDefaultDeclaration'
+        ? `return (${generator(node.declaration).code});`
+        : generator(node).code)
+      .join('\n');
+    return new Function(...bindings, body);
+  }
+
+  function mount(definition, app = { $def: {} }) {
+    const vm = { ...definition, ...structuredClone(definition.data || definition.protected || {}), $app: app };
+    for (const [name, get] of Object.entries(definition.computed || {})) {
+      Object.defineProperty(vm, name, { get });
+    }
+    vm.onInit?.();
+    return vm;
+  }
+
+  function fixture(t, files) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kovo-semantics-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    for (const [name, source] of Object.entries(files)) {
+      const file = path.join(dir, name);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, source);
+    }
+    return path.join(dir, 'Page.tsx');
+  }
+
+  test('reducers support lazy initialization, module and inline reducers and scoped dispatch', () => {
+    const { content, warnings } = transform(`
+      import { external } from './reducer';
+      export function reduce(s, a) { return s + a.amount; }
+      export const initialize = (n) => n * 2;
+      export default function Widget({ step = 3 }) {
+        const [total, dispatch] = useReducer(reduce, 2, initialize);
+        const [count, change] = useReducer(function (s, a) { return s + a * step; }, 0);
+        const [other, send] = useReducer(external, 1);
+        useEffect(() => dispatch({ amount: 1 }), []);
+        function nested() { [2].forEach(function (a) { change(a); send(a); }); }
+        return <div onClick={() => dispatch({ amount: 4 })}><text>{total + count + other}</text></div>;
+      }
+    `);
+    assert.deepEqual(warnings, []);
+    assert.match(script(content), /data: \{\s*total: null/);
+    assert.match(script(content), /this\.total = initialize\(2\)/);
+    assert.match(script(content), /kovoSelf\.change\(a\)/);
+    const vm = mount(loadViewModel(content, 'external')((s, a) => s * a));
+    vm.step = 3;
+    assert.equal(vm.total, 5);
+    vm.kovoHandler0();
+    vm.nested();
+    assert.deepEqual([vm.total, vm.count, vm.other], [9, 6, 2]);
+  });
+
+  test('invalid reducer declarations and app store keys warn', () => {
+    const { warnings } = transform(`
+      export default function P() {
+        const reducer = useReducer((s, a) => s + a, 0);
+        const [value, dispatch] = useReducer();
+        const [color] = useAppStore(key, 'red');
+        return <text/>;
+      }
+    `);
+    assert.ok(warnings.some((w) => w.includes('array-destructured')));
+    assert.ok(warnings.some((w) => w.includes('at least 2 arguments')));
+    assert.ok(warnings.some((w) => w.includes('string literal key')));
+  });
+
+  test('app store initializes before effects, synchronizes pages and removes subscriptions', () => {
+    const first = transform(`
+      export default function First() {
+        const [theme, setTheme] = useAppStore('__proto__', 'dark');
+        const [count, setCount] = useAppStore('count', 0);
+        function update() { [1].forEach(function () { setTheme(prev => prev + '!'); setCount(3); }); }
+        function callback() { return setCount; }
+        return <text>{theme + count}</text>;
+      }
+    `);
+    const second = transform(`
+      export default function Second() {
+        const [color] = useAppStore('__proto__', 'light');
+        useEffect(() => capture(color), []);
+        return <text>{color}</text>;
+      }
+    `);
+    assert.deepEqual(first.warnings, []);
+    assert.deepEqual(second.warnings, []);
+    assert.equal((first.content.match(/function kovoStoreEnsure/g) || []).length, 1);
+    assert.match(first.content, /kovoStoreSet\(kovoSelf, '__proto__', prev => prev \+ '!'/);
+    const seen = [];
+    const app = { $def: {} };
+    const one = mount(loadViewModel(first.content)(), app);
+    const two = mount(loadViewModel(second.content, 'capture')((value) => seen.push(value)), app);
+    assert.deepEqual(seen, ['dark']);
+    one.update();
+    assert.equal(one.theme, 'dark!');
+    assert.equal(two.color, 'dark!');
+    one.callback()((value) => value + 1);
+    assert.equal(app.$def.kovoStore.count, 4);
+    app.$def.kovoStore.__proto__ = 'shared';
+    two.onShow();
+    assert.equal(two.color, 'shared');
+    two.onDestroy();
+    assert.equal(app.$def.kovoStoreSubs.__proto__.length, 1);
+    one.update();
+    assert.equal(two.color, 'shared');
+    one.onDestroy();
+    assert.equal(app.$def.kovoStoreSubs.__proto__.length, 0);
+  });
+
+  test('npm hooks prefer source entries, follow barrels and resolve scoped subpaths', (t) => {
+    const source = `
+      import { useCounter } from 'my-kovo-hooks';
+      import useTimer from '@acme/hooks/useTimer';
+      export default function P() {
+        const [count, increment] = useCounter();
+        const { timer } = useTimer();
+        return <text onClick={increment}>{count + timer}</text>;
+      }
+    `;
+    const filename = fixture(t, {
+      'Page.tsx': source,
+      'node_modules/my-kovo-hooks/package.json': JSON.stringify({ main: 'built.js', kovo: 'src/index.ts', source: 'wrong.ts', exports: './built.js' }),
+      'node_modules/my-kovo-hooks/built.js': 'module.exports = {};',
+      'node_modules/my-kovo-hooks/src/index.ts': 'export { useCounter } from "./counter";',
+      'node_modules/my-kovo-hooks/src/counter.ts': `
+        import { useState } from 'kovo-ux';
+        import { add } from './math';
+        import device from '@system.device';
+        export function useCounter() {
+          const [count, setCount] = useState<number>(1);
+          const increment = () => { device.getInfo({}); setCount(add(count)); };
+          return [count, increment];
+        }
+      `,
+      'node_modules/my-kovo-hooks/src/math.js': 'export const add = (x) => x + 1;',
+      'node_modules/@acme/hooks/package.json': '{}',
+      'node_modules/@acme/hooks/useTimer.tsx': `
+        import { delay as duration } from './delay';
+        export default function useTimer() { const [timer] = useState(duration); return { timer }; }
+      `,
+      'node_modules/@acme/hooks/delay.ts': 'export const delay: number = 5;',
+    });
+    const { content, warnings } = transform(source, filename);
+    assert.deepEqual(warnings, []);
+    assert.doesNotMatch(content, /import .*useCounter|import .*useTimer/);
+    assert.match(content, /from '\.\/node_modules\/my-kovo-hooks\/src\/math'/);
+    assert.match(content, /from '@system\.device'/);
+    assert.match(content, /const delay = 5;\s*const duration = delay;/);
+    const vm = mount(loadViewModel(content, 'add', 'device')((x) => x + 1, { getInfo() {} }));
+    vm.increment();
+    assert.deepEqual([vm.count, vm.timer], [2, 5]);
+    const invalid = transform(source.replace(/useCounter/g, 'useUnknown'), filename);
+    assert.ok(invalid.warnings.some((w) => w.includes('has no exported hook "useUnknown"')));
+  });
+
+  test('async effects stop after await on destroy and async members keep their scope', async () => {
+    const source = `
+      export default function P() {
+        const [data, setData] = useState(0);
+        useEffect(async () => {
+          const response = await request();
+          setData(response);
+          return () => capture();
+        }, []);
+        useLayoutEffect(async () => { setData((await request()) + 1); }, []);
+        const method = useCallback(async () => {
+          const next = await request();
+          [next].forEach(function (value) { setData(value); });
+        }, []);
+        async function run() { setData(await request()); }
+        return <text onClick={async () => { await method(); await run(); }}>{data}</text>;
+      }
+    `;
+    const { content, warnings } = transform(source);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /returns a Promise, not a cleanup function/);
+    const js = script(content);
+    assert.doesNotMatch(js, /kovoCleanup/);
+    assert.equal((js.match(/this\.kovoDestroyed = true/g) || []).length, 1);
+    assert.match(js, /const response = await request\(\);\s*if \(this\.kovoDestroyed\) return;/);
+    assert.match(js, /async kovoHandler0\(\)/);
+    assert.match(js, /async method\(\)[\s\S]*kovoSelf\.data = value/);
+    const inflight = [];
+    const request = () => new Promise((resolve) => inflight.push(resolve));
+    const vm = mount(loadViewModel(content, 'request')(request));
+    assert.equal(inflight.length, 2);
+    vm.onDestroy();
+    for (const resolve of inflight) resolve(10);
+    await Promise.resolve();
+    assert.equal(vm.data, 0);
+    const live = mount(loadViewModel(content, 'request')(async () => 12));
+    await live.kovoHandler0();
+    assert.equal(live.data, 12);
+  });
+
+  test('external CSS precedes local styles and preserves nested shape and width rules', (t) => {
+    const source = `
+      import './page.css';
+      export const style = \`.active { color: red; }\`;
+      export default function P() { return <text className="active"/>; }
+    `;
+    const filename = fixture(t, {
+      'Page.tsx': source,
+      'page.css': `
+        .active { color: blue; }
+        @media (shape: circle) { .active { color: green; } .unused { color: black; } }
+        @media (shape: rect) { .active { color: white; } }
+        @media (shape: pill-shaped) { @media (min-width: 192px) { .active { color: red; } } }
+      `,
+      'theme.less': '@accent: blue; .active { color: @accent; }',
+      'theme.scss': '$accent: blue; .active { color: $accent; }',
+    });
+    const css = transform(source, filename);
+    assert.deepEqual(css.warnings, []);
+    assert.match(css.content, /color: blue;[\s\S]*color: red;/);
+    assert.match(css.content, /@media \(shape: circle\) \{\s*\.active \{ color: green; \}\s*\}/);
+    assert.match(css.content, /@media \(shape: rect\) \{\s*\.active \{ color: white; \}\s*\}/);
+    assert.match(css.content, /@media \(shape: pill-shaped\) \{\s*@media \(min-width: 192px\) \{\s*\.active \{ color: red; \}\s*\}\s*\}/);
+    assert.doesNotMatch(css.content, /\.unused|import '.\/page\.css'/);
+    const less = transform(source.replace('./page.css', './theme.less'), filename);
+    assert.deepEqual(less.warnings, []);
+    assert.match(less.content, /<style lang="less">[\s\S]*@accent/);
+    const scss = transform(source.replace("import './page.css';", "import theme from './theme.scss';"), filename);
+    assert.match(scss.content, /<style lang="scss">/);
+    assert.doesNotMatch(script(scss.content), /theme\.scss/);
+    const mixed = transform("import './theme.less';\n" + source.replace('./page.css', './theme.scss'), filename);
+    assert.ok(mixed.warnings.some((w) => w.includes('Incompatible stylesheet languages')));
+    assert.ok(transform(source).warnings.some((w) => w.includes('could not be read')));
+    assert.ok(transform(source.replace('page.css', 'missing.css'), filename).warnings.some((w) => w.includes('could not be read')));
+  });
+
+  test('screen shape uses the platform once and updates aliases, flags and the object form', () => {
+    const source = `
+      import systemDevice from '@system.device';
+      export default function P() {
+        const { shape: watchShape, width, isRect } = useScreenShape();
+        const { isPill } = useScreenShape();
+        const screen = useScreenShape();
+        return <text>{watchShape + width + isRect + isPill + screen.height}</text>;
+      }
+    `;
+    const result = transform(source);
+    assert.deepEqual(result.warnings, []);
+    assert.equal((result.content.match(/from '@system\.device'/g) || []).length, 1);
+    assert.match(result.content, /systemDevice\.getInfo/);
+    assert.match(transform(source.replace(/import systemDevice.*;/, '')).content, /import kovoDevice from '@system\.device'/);
+    let receive;
+    const vm = mount(loadViewModel(result.content, 'systemDevice')({
+      getInfo({ success }) { receive = success; },
+    }));
+    assert.deepEqual([vm.watchShape, vm.width, vm.isRect, vm.isPill], ['circle', 466, false, false]);
+    receive({ screenShape: 'pill-shaped', screenHeight: 500, screenWidth: 200 });
+    assert.deepEqual([vm.watchShape, vm.width, vm.isRect, vm.isPill], ['pill-shaped', 200, false, true]);
+    assert.deepEqual(vm.screen, { shape: 'pill-shaped', width: 200, height: 500, isCircle: false, isRect: false, isPill: true });
+  });
+
+  test('semantic errors retain messages and carry the precise TSX token location', () => {
+    const cases = [
+      ['  if (ready) return <text/>;\n  return <div/>;', 'if', /Early returns are not supported/],
+      ['  return <text {...props}/>;', '{...props}', /Spread/],
+      ['  return <text onClick/>;', 'onClick', /must have a value/],
+      ['  return <text style={{ ...styles }}/>;', '...styles', /in style is not supported/],
+      ['  return <div>{nodes.map(1)}</div>;', '1', /callback must be a function/],
+      ['  return <div>{nodes.map(_x => <text/> )}</div>;', '_x', /cannot start with/],
+      ['  return <div>{ok ? 5 : <text/>}</div>;', '5', /Ternary branch/],
+      ['  const [$x] = useState(1);\n  return <text>{$x}</text>;', '$x', /reserved by Vela/],
+    ];
+    for (const [body, token, message] of cases) {
+      const line = body.split('\n')[0];
+      const column = line.indexOf(token);
+      assert.throws(() => transform(`export default function P() {\n${body}\n}`, 'Page.tsx'), (err) => {
+        assert.match(err.message, message);
+        assert.ok(err.message.startsWith(`[vela-ux] Page.tsx:2:${column + 1}: `), err.message);
+        assert.ok(err.message.includes(`\n  ${line}\n  ${'~'.repeat(column)}^`));
+        assert.equal(err.filename, 'Page.tsx');
+        assert.deepEqual([err.loc.line, err.loc.column], [2, column]);
+        return true;
+      });
+    }
+  });
+});
